@@ -1,0 +1,12 @@
+[package]
+name = "crackstation-pow"
+version = "0.1.0"
+edition = "2021"
+description = "The proof-of-work function shared by the CrackStation server and its browser solver"
+license = "AGPL-3.0-or-later"
+publish = false
+
+[dependencies]
+# Argon2id is the whole puzzle. No default features: the PHC string format, the
+# allocator and the RNG are all unused, and the browser build has no allocator at all.
+argon2 = { version = "0.6", default-features = false }

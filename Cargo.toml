@@ -3,6 +3,14 @@ name = "crackstation-rust"
 version = "0.1.0"
 edition = "2021"
 
+# The proof-of-work crate is a member so that a plain `cargo test` here runs its tests
+# too. pow/wasm is the same code built for the browser; it targets wasm32, is built only
+# by dev/build-pow-wasm.sh, and must stay out of the server's build.
+[workspace]
+members = [".", "pow/core"]
+default-members = [".", "pow/core"]
+exclude = ["pow/wasm"]
+
 [dependencies]
 # Web framework
 axum = "0.7"
@@ -19,6 +27,10 @@ sqlx = { version = "0.8.1", features = ["runtime-tokio-rustls", "mysql"] }
 
 # Hash lookups
 preimage = { version = "0.1.2", default-features = false }
+
+# The proof-of-work function that gates hash submissions. Shared with the browser
+# solver in pow/wasm, which is why it lives in its own crate.
+crackstation-pow = { path = "pow/core" }
 
 # HTTP client (for reCAPTCHA verification)
 reqwest = { version = "0.12", features = ["json"] }
@@ -68,3 +80,15 @@ tempfile = "3"
 # are debugging rather than in the deployed artifact.
 [profile.release]
 overflow-checks = true
+
+# Argon2 fills 16 MiB per evaluation, and unoptimised it takes long enough to make the
+# debug server and the test suite sluggish. These three crates are the whole of that
+# inner loop; everything else stays a normal debug build.
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.blake2]
+opt-level = 3
+
+[profile.dev.package.crackstation-pow]
+opt-level = 3
