@@ -76,11 +76,26 @@ const PRUNE_INTERVAL_SECONDS: u64 = 30;
 
 /// How many submissions may be in Argon2 verification at once.
 ///
-/// Each one needs 16 MiB of working memory, and the admission limit in `main.rs` lets
-/// far more requests than this run concurrently, so without a bound a burst of
-/// submissions could ask for gigabytes. Eight buffers is 128 MiB, and at about 25 ms
-/// to verify a valid submission is still several hundred redemptions a second.
-const MAX_CONCURRENT_VERIFICATIONS: usize = 8;
+/// Each one needs 16 MiB of working memory and, while it runs, about an eighth of a
+/// desktop's memory bandwidth -- the puzzle is as memory-bound for the server as it is
+/// for a solver. Four keeps verification from taking the machine away from everything
+/// else it serves. Measured on a 16-core desktop, a valid submission takes about 45 ms
+/// to verify and a wrong one about 15 ms, so four slots clear roughly 90 genuine
+/// submissions a second: hundreds of times what the site sees.
+const MAX_CONCURRENT_VERIFICATIONS: usize = 4;
+
+/// How many submissions may wait for a verification slot before more are turned away.
+///
+/// A waiting submission holds a blocking-pool thread, and that thread cannot be
+/// cancelled: if the client hangs up, the admission limit in `main.rs` counts the
+/// request as gone while the thread stays parked. An unbounded queue therefore let a
+/// burst of submissions -- each needing only a genuine challenge, which is free -- park
+/// threads without limit and starve the whole site. With a bound, the worst a flood can
+/// do is have submissions answered "busy" while it lasts.
+///
+/// 32 waiters behind four slots is under half a second of queue at the measured
+/// verification time, which is as long as it is worth making anyone wait.
+const MAX_WAITING_VERIFICATIONS: usize = 32;
 
 /// Length of the HMAC-SHA256 tag on a challenge.
 const TAG_LENGTH: usize = 32;
@@ -215,11 +230,14 @@ pub enum Rejection {
     WrongSolution,
     /// The spent set is at [`MAX_SPENT_CHALLENGES`], so nothing can be redeemed safely.
     Busy,
+    /// Every verification slot is taken and the queue for them is full, so this
+    /// submission was turned away without being checked.
+    Overloaded,
 }
 
 impl Rejection {
     /// Every variant, in the order the counters are kept.
-    pub const ALL: [Rejection; 7] = [
+    pub const ALL: [Rejection; 8] = [
         Rejection::Missing,
         Rejection::Malformed,
         Rejection::Forged,
@@ -227,6 +245,7 @@ impl Rejection {
         Rejection::AlreadySpent,
         Rejection::WrongSolution,
         Rejection::Busy,
+        Rejection::Overloaded,
     ];
 
     /// Short name used in log lines and counters.
@@ -239,6 +258,7 @@ impl Rejection {
             Rejection::AlreadySpent => "already_spent",
             Rejection::WrongSolution => "wrong_solution",
             Rejection::Busy => "busy",
+            Rejection::Overloaded => "overloaded",
         }
     }
 }
@@ -344,6 +364,8 @@ impl Counters {
 struct SpentChallenges {
     expires_at_by_id: HashMap<[u8; CHALLENGE_ID_LENGTH], u64>,
     next_prune_at: u64,
+    /// The latest time any caller has reported. See [`SpentChallenges::advance`].
+    latest_now: u64,
 }
 
 impl SpentChallenges {
@@ -351,13 +373,30 @@ impl SpentChallenges {
         Self {
             expires_at_by_id: HashMap::new(),
             next_prune_at: 0,
+            latest_now: 0,
         }
+    }
+
+    /// Take a caller's idea of the time and return the set's: the latest anyone has
+    /// reported, which never goes backwards.
+    ///
+    /// Callers read the clock when their request arrives, and may then wait for a
+    /// verification slot. One can therefore turn up here with a time older than the one
+    /// an earlier caller used to sweep the set. If each were taken at its word, a copy
+    /// of a redeemed submission that had been waiting since just before its challenge
+    /// expired would find the entry swept, still believe the challenge was alive, and
+    /// be accepted a second time. Judging everyone by the latest time seen closes that:
+    /// whatever time swept an entry also makes its challenge expired for every later
+    /// caller. It also means a system clock stepping backwards cannot revive anything.
+    fn advance(&mut self, now: u64) -> u64 {
+        self.latest_now = self.latest_now.max(now);
+        self.latest_now
     }
 
     /// Forget ids whose challenges have expired, at most once per interval.
     ///
-    /// An expired id needs no entry: [`ProofOfWork::redeem`] refuses an expired
-    /// challenge before it ever consults this set.
+    /// An expired id needs no entry: [`SpentChallenges::check`] refuses an expired
+    /// challenge before it looks for one.
     fn prune_if_due(&mut self, now: u64) {
         if now < self.next_prune_at {
             return;
@@ -367,13 +406,19 @@ impl SpentChallenges {
         self.next_prune_at = now.saturating_add(PRUNE_INTERVAL_SECONDS);
     }
 
-    /// Whether `id` could be recorded right now.
+    /// Whether the challenge `id`, which expires at `expires_at`, could be recorded as
+    /// redeemed right now.
     fn check(
         &mut self,
         id: &[u8; CHALLENGE_ID_LENGTH],
+        expires_at: u64,
         now: u64,
         capacity: usize,
     ) -> Result<(), Rejection> {
+        let now = self.advance(now);
+        if now >= expires_at {
+            return Err(Rejection::Expired);
+        }
         self.prune_if_due(now);
         if self.expires_at_by_id.contains_key(id) {
             return Err(Rejection::AlreadySpent);
@@ -384,7 +429,7 @@ impl SpentChallenges {
         Ok(())
     }
 
-    /// Record `id` as redeemed, unless it already is or there is no room.
+    /// Record `id` as redeemed, unless it has expired, already is, or there is no room.
     fn record(
         &mut self,
         id: [u8; CHALLENGE_ID_LENGTH],
@@ -392,7 +437,7 @@ impl SpentChallenges {
         now: u64,
         capacity: usize,
     ) -> Result<(), Rejection> {
-        self.check(&id, now, capacity)?;
+        self.check(&id, expires_at, now, capacity)?;
         self.expires_at_by_id.insert(id, expires_at);
         Ok(())
     }
@@ -400,12 +445,14 @@ impl SpentChallenges {
 
 /// A bounded supply of Argon2 working memory for verification.
 ///
-/// Buffers are created on first use, up to [`MAX_CONCURRENT_VERIFICATIONS`], and then
-/// reused. A verification that finds them all in use waits for one to come back; it is
-/// running on a blocking-pool thread (see `blocking_middleware`), so waiting parks a
-/// thread the admission limit has already accounted for rather than stalling the async
-/// runtime.
+/// Buffers are created on first use, up to `slots` of them, and then reused. A
+/// verification that finds them all in use waits for one to come back, unless
+/// `max_waiting` others are already waiting, in which case it is refused. It is running
+/// on a blocking-pool thread (see `blocking_middleware`), so waiting parks a thread
+/// rather than stalling the async runtime -- which is exactly why the wait is bounded.
 struct VerificationMemory {
+    slots: usize,
+    max_waiting: usize,
     pool: Mutex<MemoryPool>,
     returned: Condvar,
 }
@@ -413,27 +460,33 @@ struct VerificationMemory {
 struct MemoryPool {
     idle: Vec<Vec<Block>>,
     created: usize,
+    waiting: usize,
 }
 
 /// One buffer on loan. Returning it on drop means a panic during verification cannot
-/// leak a slot; leaking all of them would deadlock every later submission.
+/// leak a slot; leaking all of them would turn every later submission away.
 struct MemoryLease<'pool> {
     owner: &'pool VerificationMemory,
     buffer: Option<Vec<Block>>,
 }
 
 impl VerificationMemory {
-    fn new() -> Self {
+    fn new(slots: usize, max_waiting: usize) -> Self {
         Self {
+            slots,
+            max_waiting,
             pool: Mutex::new(MemoryPool {
                 idle: Vec::new(),
                 created: 0,
+                waiting: 0,
             }),
             returned: Condvar::new(),
         }
     }
 
-    fn borrow(&self) -> MemoryLease<'_> {
+    /// Borrow a buffer, waiting for one if the queue has room. `None` means every
+    /// buffer is in use and the queue is full.
+    fn borrow(&self) -> Option<MemoryLease<'_>> {
         let mut pool = self
             .pool
             .lock()
@@ -443,20 +496,25 @@ impl VerificationMemory {
             if let Some(buffer) = pool.idle.pop() {
                 break buffer;
             }
-            if pool.created < MAX_CONCURRENT_VERIFICATIONS {
+            if pool.created < self.slots {
                 pool.created += 1;
                 break vec![Block::new(); MEMORY_BLOCKS];
             }
+            if pool.waiting >= self.max_waiting {
+                return None;
+            }
+            pool.waiting += 1;
             pool = self
                 .returned
                 .wait(pool)
                 .expect("the verification memory pool lock must not be poisoned");
+            pool.waiting -= 1;
         };
 
-        MemoryLease {
+        Some(MemoryLease {
             owner: self,
             buffer: Some(buffer),
-        }
+        })
     }
 }
 
@@ -522,7 +580,10 @@ impl ProofOfWork {
             difficulty,
             spent_capacity,
             spent: Mutex::new(SpentChallenges::new()),
-            memory: VerificationMemory::new(),
+            memory: VerificationMemory::new(
+                MAX_CONCURRENT_VERIFICATIONS,
+                MAX_WAITING_VERIFICATIONS,
+            ),
             counters: Counters::default(),
         }
     }
@@ -616,22 +677,23 @@ impl ProofOfWork {
         // From here on the challenge is known to be one this process issued, so its
         // fields can be trusted.
         let expires_at = challenge.expires_at();
-        if now >= expires_at {
-            return Err(Rejection::Expired);
-        }
 
-        // Asked before the expensive step so that a replay, or any submission while the
-        // set is full, is turned away without costing an Argon2 evaluation.
+        // Asked before the expensive step so that an expired challenge, a replay, or
+        // any submission while the set is full is turned away without costing an Argon2
+        // evaluation.
         self.lock_spent()
-            .check(&challenge.id, now, self.spent_capacity)?;
+            .check(&challenge.id, expires_at, now, self.spent_capacity)?;
 
-        if !self.solves(&challenge.id, &nonces) {
-            return Err(Rejection::WrongSolution);
+        match self.solves(&challenge.id, &nonces) {
+            None => return Err(Rejection::Overloaded),
+            Some(false) => return Err(Rejection::WrongSolution),
+            Some(true) => {}
         }
 
-        // Asked again, under the same lock as the insert: two copies of one solution
+        // Asked again, under the same lock as the insert. Two copies of one solution
         // can both pass the check above while they verify, and exactly one of them must
-        // be accepted.
+        // be accepted; and this one may have waited long enough for the challenge to
+        // expire and its other copy's entry to be swept, which `record` also refuses.
         self.lock_spent()
             .record(challenge.id, expires_at, now, self.spent_capacity)?;
 
@@ -649,16 +711,21 @@ impl ProofOfWork {
             .expect("the spent-challenge lock must not be poisoned")
     }
 
-    /// Whether every nonce solves the puzzle for `id`.
-    fn solves(&self, id: &[u8; CHALLENGE_ID_LENGTH], nonces: &[u64; SOLUTIONS_REQUIRED]) -> bool {
-        let mut lease = self.memory.borrow();
+    /// Whether every nonce solves the puzzle for `id`, or `None` if the server is too
+    /// busy verifying other submissions to find out.
+    fn solves(
+        &self,
+        id: &[u8; CHALLENGE_ID_LENGTH],
+        nonces: &[u64; SOLUTIONS_REQUIRED],
+    ) -> Option<bool> {
+        let mut lease = self.memory.borrow()?;
         let memory = lease.blocks();
-        nonces.iter().all(|&nonce| {
+        Some(nonces.iter().all(|&nonce| {
             crackstation_pow::meets_difficulty(
                 &crackstation_pow::evaluate(id, nonce, memory),
                 self.difficulty.per_solution(),
             )
-        })
+        }))
     }
 }
 
@@ -1110,6 +1177,39 @@ mod tests {
         );
     }
 
+    /// A copy of a redeemed submission that has been waiting since before the challenge
+    /// expired still carries its arrival time, at which the challenge was alive. If the
+    /// spent entry has been swept in the meantime, that stale time must not let the
+    /// copy through: the gate goes by the latest time it has seen from anyone.
+    #[test]
+    fn a_stale_copy_cannot_redeem_a_challenge_whose_entry_has_been_swept() {
+        let gate = gate();
+        let (token, nonces) = issue_and_solve(&gate, NOW);
+        let last_second = NOW + CHALLENGE_LIFETIME_SECONDS - 1;
+        assert_eq!(
+            gate.redeem(&token, &nonces, last_second),
+            Ok(Accepted {
+                age_seconds: CHALLENGE_LIFETIME_SECONDS - 1
+            })
+        );
+
+        // Someone else redeems after the first challenge has expired, which sweeps its
+        // entry out of the spent set.
+        let later = NOW + CHALLENGE_LIFETIME_SECONDS + 60;
+        let (other_token, other_nonces) = issue_and_solve(&gate, later);
+        assert_eq!(
+            gate.redeem(&other_token, &other_nonces, later),
+            Ok(Accepted { age_seconds: 0 })
+        );
+        assert_eq!(gate.lock_spent().expires_at_by_id.len(), 1);
+
+        assert_eq!(
+            gate.redeem(&token, &nonces, last_second),
+            Err(Rejection::Expired),
+            "a second redemption of one proof of work"
+        );
+    }
+
     // ===== Redeeming: forgery =====
 
     /// Replace the character at `index` with a different hex digit.
@@ -1374,15 +1474,62 @@ mod tests {
     #[test]
     fn the_spent_set_refuses_a_repeat_and_reports_a_full_set() {
         let mut spent = SpentChallenges::new();
+        let expires = NOW + 600;
 
-        assert_eq!(spent.record(id(1), NOW + 600, NOW, 2), Ok(()));
-        assert_eq!(spent.record(id(1), NOW + 600, NOW, 2), Err(Rejection::AlreadySpent));
-        assert_eq!(spent.record(id(2), NOW + 600, NOW, 2), Ok(()));
-        assert_eq!(spent.record(id(3), NOW + 600, NOW, 2), Err(Rejection::Busy));
-        assert_eq!(spent.check(&id(3), NOW, 2), Err(Rejection::Busy));
+        assert_eq!(spent.record(id(1), expires, NOW, 2), Ok(()));
+        assert_eq!(spent.record(id(1), expires, NOW, 2), Err(Rejection::AlreadySpent));
+        assert_eq!(spent.record(id(2), expires, NOW, 2), Ok(()));
+        assert_eq!(spent.record(id(3), expires, NOW, 2), Err(Rejection::Busy));
+        assert_eq!(spent.check(&id(3), expires, NOW, 2), Err(Rejection::Busy));
         // A repeat is still reported as a repeat when the set is full.
-        assert_eq!(spent.check(&id(1), NOW, 2), Err(Rejection::AlreadySpent));
+        assert_eq!(spent.check(&id(1), expires, NOW, 2), Err(Rejection::AlreadySpent));
         assert_eq!(spent.expires_at_by_id.len(), 2);
+    }
+
+    /// Expiry is judged before anything else, exactly at the boundary, and an expired
+    /// challenge is never recorded.
+    #[test]
+    fn the_spent_set_refuses_an_expired_challenge() {
+        let mut spent = SpentChallenges::new();
+
+        assert_eq!(spent.check(&id(1), NOW + 100, NOW + 99, 10), Ok(()));
+        assert_eq!(spent.check(&id(1), NOW + 100, NOW + 100, 10), Err(Rejection::Expired));
+        assert_eq!(spent.record(id(1), NOW + 100, NOW + 100, 10), Err(Rejection::Expired));
+        assert_eq!(spent.expires_at_by_id.len(), 0);
+    }
+
+    /// The set goes by the latest time anyone has reported. A caller arriving with an
+    /// older time -- because it read the clock and then queued, or because the system
+    /// clock stepped back -- is judged by the later one.
+    #[test]
+    fn the_spent_set_never_goes_back_in_time() {
+        let mut spent = SpentChallenges::new();
+
+        assert_eq!(spent.advance(NOW), NOW);
+        assert_eq!(spent.advance(NOW + 50), NOW + 50);
+        assert_eq!(spent.advance(NOW + 10), NOW + 50);
+        assert_eq!(spent.advance(NOW + 50), NOW + 50);
+
+        // Alive at the time the caller reports, expired at the time the set knows.
+        assert_eq!(spent.check(&id(1), NOW + 40, NOW + 10, 10), Err(Rejection::Expired));
+        assert_eq!(spent.record(id(1), NOW + 40, NOW + 10, 10), Err(Rejection::Expired));
+    }
+
+    /// The sequence behind a double redemption, at the level where it happens: an id is
+    /// recorded, a later caller sweeps it at its expiry, and an earlier-stamped caller
+    /// then tries to record it again.
+    #[test]
+    fn the_spent_set_cannot_be_made_to_record_a_swept_id_again() {
+        let mut spent = SpentChallenges::new();
+        spent.record(id(1), NOW + 100, NOW + 99, 10).expect("alive and unspent");
+
+        // Swept by a caller whose clock reads the expiry time.
+        spent.next_prune_at = 0;
+        assert_eq!(spent.check(&id(2), NOW + 700, NOW + 100, 10), Ok(()));
+        assert_eq!(spent.expires_at_by_id.len(), 0);
+
+        assert_eq!(spent.record(id(1), NOW + 100, NOW + 99, 10), Err(Rejection::Expired));
+        assert_eq!(spent.expires_at_by_id.len(), 0);
     }
 
     /// Entries leave when their challenge has expired, and not a second earlier: an id
@@ -1464,12 +1611,14 @@ mod tests {
         let (solving, failing) = classify(&id_of(&issued), issued.difficulty);
         let good = join(&solving);
 
+        // The expired attempt goes last: the gate never goes back in time, so nothing
+        // stamped earlier could follow it.
         let rejected = [
             gate.redeem("", "", NOW),
             gate.redeem("garbage", &good, NOW),
             gate.redeem(&with_digit_changed(&issued.token, issued.token.len() - 1), &good, NOW),
-            gate.redeem(&issued.token, &good, NOW + CHALLENGE_LIFETIME_SECONDS),
             gate.redeem(&issued.token, &join(&failing), NOW),
+            gate.redeem(&issued.token, &good, NOW + CHALLENGE_LIFETIME_SECONDS),
         ];
 
         assert_eq!(
@@ -1478,8 +1627,8 @@ mod tests {
                 Err(Rejection::Missing),
                 Err(Rejection::Malformed),
                 Err(Rejection::Forged),
-                Err(Rejection::Expired),
                 Err(Rejection::WrongSolution),
+                Err(Rejection::Expired),
             ]
         );
         assert_eq!(gate.lock_spent().expires_at_by_id.len(), 0);
@@ -1487,94 +1636,182 @@ mod tests {
 
     // ===== Verification memory =====
 
+    fn pool_counts(memory: &VerificationMemory) -> (usize, usize, usize) {
+        let pool = memory.pool.lock().expect("the pool lock must not be poisoned");
+        (pool.created, pool.idle.len(), pool.waiting)
+    }
+
+    /// Wait, briefly, for something another thread is about to make true.
+    fn eventually(what: &str, condition: impl Fn() -> bool) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !condition() {
+            assert!(std::time::Instant::now() < deadline, "timed out waiting for {what}");
+            std::thread::yield_now();
+        }
+    }
+
     /// Buffers are reused rather than created per verification, and a returned buffer
     /// is the one handed out next.
     #[test]
     fn verification_memory_is_created_on_demand_and_reused() {
-        let memory = VerificationMemory::new();
-        assert_eq!(memory.pool.lock().expect("unpoisoned").created, 0);
+        let memory = VerificationMemory::new(4, 0);
+        assert_eq!(pool_counts(&memory), (0, 0, 0));
 
         {
-            let mut first = memory.borrow();
-            let mut second = memory.borrow();
+            let mut first = memory.borrow().expect("a free slot");
+            let mut second = memory.borrow().expect("a free slot");
             assert_eq!(first.blocks().len(), MEMORY_BLOCKS);
             assert_eq!(second.blocks().len(), MEMORY_BLOCKS);
-            assert_eq!(memory.pool.lock().expect("unpoisoned").created, 2);
+            assert_eq!(pool_counts(&memory), (2, 0, 0));
         }
+        assert_eq!(pool_counts(&memory), (2, 2, 0));
 
-        let pool = memory.pool.lock().expect("unpoisoned");
-        assert_eq!((pool.created, pool.idle.len()), (2, 2));
-        drop(pool);
-
-        let _again = memory.borrow();
-        let pool = memory.pool.lock().expect("unpoisoned");
-        assert_eq!((pool.created, pool.idle.len()), (2, 1));
+        let _again = memory.borrow().expect("an idle buffer");
+        assert_eq!(pool_counts(&memory), (2, 1, 0));
     }
 
-    /// With every buffer out, the next borrower waits instead of allocating a ninth,
-    /// and proceeds as soon as one comes back.
+    /// With every buffer out, a borrower waits instead of allocating another, and
+    /// proceeds as soon as one comes back.
     #[test]
-    fn verification_memory_never_exceeds_its_bound() {
-        let memory = Arc::new(VerificationMemory::new());
-        let mut leases: Vec<MemoryLease<'_>> = (0..MAX_CONCURRENT_VERIFICATIONS)
-            .map(|_| memory.borrow())
+    fn verification_memory_makes_a_borrower_wait_for_a_free_slot() {
+        let memory = Arc::new(VerificationMemory::new(2, 1));
+        let mut leases: Vec<MemoryLease<'_>> = (0..2)
+            .map(|_| memory.borrow().expect("a free slot"))
             .collect();
 
         let (sender, receiver) = std::sync::mpsc::channel();
         let waiter = {
             let memory = memory.clone();
             std::thread::spawn(move || {
-                let _lease = memory.borrow();
-                sender.send(()).expect("the test is still listening");
+                let lease = memory.borrow();
+                sender.send(lease.is_some()).expect("the test is still listening");
             })
         };
 
+        eventually("the borrower to start waiting", || pool_counts(&memory) == (2, 0, 1));
         assert_eq!(
-            receiver.recv_timeout(std::time::Duration::from_millis(200)),
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout),
+            receiver.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Empty),
             "a borrower must wait while every buffer is out"
-        );
-        assert_eq!(
-            memory.pool.lock().expect("unpoisoned").created,
-            MAX_CONCURRENT_VERIFICATIONS
         );
 
         leases.pop();
-        receiver
-            .recv_timeout(std::time::Duration::from_secs(10))
-            .expect("the waiter must proceed once a buffer is returned");
-        waiter.join().expect("the waiter must not panic");
         assert_eq!(
-            memory.pool.lock().expect("unpoisoned").created,
-            MAX_CONCURRENT_VERIFICATIONS
+            receiver.recv_timeout(std::time::Duration::from_secs(10)),
+            Ok(true),
+            "the waiter must be given the returned buffer"
         );
+        waiter.join().expect("the waiter must not panic");
+        assert_eq!(pool_counts(&memory), (2, 1, 0));
     }
 
-    /// A panic while a buffer is on loan must give it back, or eight panics would
-    /// leave every later submission waiting forever.
+    /// The bound that keeps a flood of submissions from parking a thread each: once the
+    /// queue is full, the next borrower is refused immediately rather than added to it.
+    #[test]
+    fn verification_memory_refuses_once_its_queue_is_full() {
+        let memory = Arc::new(VerificationMemory::new(1, 2));
+        let held = memory.borrow().expect("the only slot");
+
+        let waiters: Vec<_> = (0..2)
+            .map(|_| {
+                let memory = memory.clone();
+                std::thread::spawn(move || memory.borrow().is_some())
+            })
+            .collect();
+        eventually("both waiters to queue", || pool_counts(&memory) == (1, 0, 2));
+
+        // Refused at once, on this thread: if it queued instead, this test would hang.
+        assert!(memory.borrow().is_none());
+        assert!(memory.borrow().is_none());
+        assert_eq!(pool_counts(&memory), (1, 0, 2), "a refusal leaves the queue alone");
+
+        // The queue drains as the slot is passed along, and then there is room again.
+        drop(held);
+        for waiter in waiters {
+            assert!(waiter.join().expect("a waiter must not panic"));
+        }
+        assert_eq!(pool_counts(&memory), (1, 1, 0));
+        assert!(memory.borrow().is_some());
+    }
+
+    /// With no queue at all, a busy pool refuses straight away.
+    #[test]
+    fn verification_memory_with_no_queue_never_waits() {
+        let memory = VerificationMemory::new(1, 0);
+        let _held = memory.borrow().expect("the only slot");
+
+        assert!(memory.borrow().is_none());
+        assert_eq!(pool_counts(&memory), (1, 0, 0));
+    }
+
+    /// A panic while a buffer is on loan must give it back, or a few panics would
+    /// leave every later submission turned away.
     #[test]
     fn a_panic_during_verification_returns_its_memory() {
-        let memory = Arc::new(VerificationMemory::new());
+        let memory = Arc::new(VerificationMemory::new(4, 0));
 
         let panicked = {
             let memory = memory.clone();
             std::thread::spawn(move || {
-                let _lease = memory.borrow();
+                let _lease = memory.borrow().expect("a free slot");
                 panic!("simulated failure while verifying");
             })
             .join()
         };
         assert!(panicked.is_err());
+        assert_eq!(pool_counts(&memory), (1, 1, 0));
+    }
 
-        let pool = memory.pool.lock().expect("the pool lock must not be poisoned");
-        assert_eq!((pool.created, pool.idle.len()), (1, 1));
+    /// The deployed limits, pinned: four verifications at once, thirty-two waiting.
+    #[test]
+    fn the_gate_is_built_with_the_documented_verification_limits() {
+        let gate = gate();
+        assert_eq!((gate.memory.slots, gate.memory.max_waiting), (4, 32));
+    }
+
+    /// When verification is saturated the gate says so instead of queueing: the
+    /// submission is not checked, the challenge is not spent, and the same proof of
+    /// work is accepted once there is room.
+    #[test]
+    fn a_submission_that_cannot_be_verified_is_turned_away_unspent() {
+        let mut gate = gate();
+        gate.memory = VerificationMemory::new(1, 0);
+        let (token, nonces) = issue_and_solve(&gate, NOW);
+
+        let held = gate.memory.borrow().expect("the only slot");
+        assert_eq!(gate.redeem(&token, &nonces, NOW), Err(Rejection::Overloaded));
+        assert_eq!(gate.lock_spent().expires_at_by_id.len(), 0);
+        drop(held);
+
+        assert_eq!(gate.redeem(&token, &nonces, NOW), Ok(Accepted { age_seconds: 0 }));
+    }
+
+    /// A replay, an expired challenge and a malformed one are refused for what they
+    /// are even when verification is saturated: none of them needs a slot.
+    #[test]
+    fn cheap_rejections_do_not_depend_on_a_free_verification_slot() {
+        let mut gate = gate();
+        gate.memory = VerificationMemory::new(1, 0);
+        let (token, nonces) = issue_and_solve(&gate, NOW);
+        assert_eq!(gate.redeem(&token, &nonces, NOW), Ok(Accepted { age_seconds: 0 }));
+        let (unspent_token, unspent_nonces) = issue_and_solve(&gate, NOW);
+
+        let _held = gate.memory.borrow().expect("the only slot");
+        assert_eq!(gate.redeem(&token, &nonces, NOW), Err(Rejection::AlreadySpent));
+        assert_eq!(gate.redeem("garbage", &nonces, NOW), Err(Rejection::Malformed));
+        assert_eq!(gate.redeem("", "", NOW), Err(Rejection::Missing));
+        assert_eq!(
+            gate.redeem(&unspent_token, &unspent_nonces, NOW + CHALLENGE_LIFETIME_SECONDS),
+            Err(Rejection::Expired)
+        );
     }
 
     // ===== Totals =====
 
     #[test]
     fn totals_count_every_outcome_under_its_own_reason() {
-        let gate = ProofOfWork::with_key(KEY, difficulty(), 1);
+        let mut gate = ProofOfWork::with_key(KEY, difficulty(), 1);
+        gate.memory = VerificationMemory::new(1, 0);
         let issued = gate.issue(NOW);
         let (solving, failing) = classify(&id_of(&issued), issued.difficulty);
         let good = join(&solving);
@@ -1584,11 +1821,17 @@ mod tests {
         let _ = gate.redeem("garbage", &good, NOW);
         let _ = gate.redeem("garbage", &good, NOW);
         let _ = gate.redeem(&with_digit_changed(&issued.token, issued.token.len() - 1), &good, NOW);
-        let _ = gate.redeem(&issued.token, &good, NOW + CHALLENGE_LIFETIME_SECONDS);
         let _ = gate.redeem(&issued.token, &join(&failing), NOW);
+        {
+            let _held = gate.memory.borrow().expect("the only slot");
+            let _ = gate.redeem(&issued.token, &good, NOW);
+            let _ = gate.redeem(&issued.token, &good, NOW);
+            let _ = gate.redeem(&issued.token, &good, NOW);
+        }
         let _ = gate.redeem(&issued.token, &good, NOW);
         let _ = gate.redeem(&issued.token, &good, NOW);
         let _ = gate.redeem(&other_token, &other_nonces, NOW);
+        let _ = gate.redeem(&other_token, &other_nonces, NOW + CHALLENGE_LIFETIME_SECONDS);
 
         let totals = gate.totals();
         assert_eq!(
@@ -1596,15 +1839,17 @@ mod tests {
             Totals {
                 issued: 2,
                 accepted: 1,
-                // missing, malformed, forged, expired, already_spent, wrong_solution, busy
-                rejected: [1, 2, 1, 1, 1, 1, 1],
+                // missing, malformed, forged, expired, already_spent, wrong_solution,
+                // busy, overloaded
+                rejected: [1, 2, 1, 1, 1, 1, 1, 3],
             }
         );
         assert_eq!(totals.rejected_for(Rejection::Malformed), 2);
+        assert_eq!(totals.rejected_for(Rejection::Overloaded), 3);
         assert_eq!(
             totals.to_string(),
             "issued=2 accepted=1 missing=1 malformed=2 forged=1 expired=1 already_spent=1 \
-             wrong_solution=1 busy=1"
+             wrong_solution=1 busy=1 overloaded=3"
         );
     }
 
@@ -1624,7 +1869,8 @@ mod tests {
                 "expired",
                 "already_spent",
                 "wrong_solution",
-                "busy"
+                "busy",
+                "overloaded"
             ]
         );
     }

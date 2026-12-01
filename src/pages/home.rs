@@ -143,7 +143,7 @@ fn rejection_message(rejection: Rejection) -> &'static str {
         Rejection::AlreadySpent => {
             "This proof of work has already been used. Please submit again."
         }
-        Rejection::Busy => {
+        Rejection::Busy | Rejection::Overloaded => {
             "The server is too busy to accept submissions right now. Please try again in a \
              few minutes."
         }
@@ -153,11 +153,11 @@ fn rejection_message(rejection: Rejection) -> &'static str {
 /// The status a rejected submission is answered with.
 ///
 /// Everything the submitter got wrong is a 200 carrying an error message, as the form's
-/// other errors are. A full spent set is the server's condition rather than the
-/// submitter's, and says so.
+/// other errors are. A full spent set or a full verification queue is the server's
+/// condition rather than the submitter's, and says so.
 fn rejection_status(rejection: Rejection) -> StatusCode {
     match rejection {
-        Rejection::Busy => StatusCode::SERVICE_UNAVAILABLE,
+        Rejection::Busy | Rejection::Overloaded => StatusCode::SERVICE_UNAVAILABLE,
         Rejection::Missing
         | Rejection::Malformed
         | Rejection::Forged
@@ -274,6 +274,12 @@ mod tests {
                 ),
                 (
                     Rejection::Busy,
+                    "The server is too busy to accept submissions right now. Please try again \
+                     in a few minutes.",
+                    StatusCode::SERVICE_UNAVAILABLE
+                ),
+                (
+                    Rejection::Overloaded,
                     "The server is too busy to accept submissions right now. Please try again \
                      in a few minutes.",
                     StatusCode::SERVICE_UNAVAILABLE
