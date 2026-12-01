@@ -55,6 +55,8 @@ glob = "0.3"
 
 [dev-dependencies]
 tempfile = "3"
+# `oneshot`, for sending a request through a router in a test.
+tower = { version = "0.5", features = ["util"] }
 
 # Integer overflow panics in release instead of wrapping silently. The default release
 # profile turns these off, which is the one form of silent failure this codebase would
