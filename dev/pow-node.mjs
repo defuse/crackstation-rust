@@ -16,13 +16,13 @@
 //       for a target solve time is the rate multiplied by that time in seconds.
 //
 //   node dev/pow-node.mjs submit <challenge-json>
-//       Run the page's own script, static/js/home.js, against a stand-in for the form:
+//       Run the page's own script, static/js/crackform.js, against a stand-in for the form:
 //       press the button, let it fetch the given challenge and solve it, and print the
 //       two hidden fields it filled in before submitting -- the challenge on the first
 //       line and the nonces on the second.
 //
 //   node dev/pow-node.mjs check-page
-//       Run static/js/home.js through everything else it has to handle -- an empty
+//       Run static/js/crackform.js through everything else it has to handle -- an empty
 //       form, a server that will not issue a challenge, a second press mid-solve, a
 //       worker that fails, a page restored from the back/forward cache -- and exit
 //       non-zero on the first thing it gets wrong.
@@ -97,10 +97,10 @@ function solve(challengeId, difficulty, solutionsRequired, workerCount) {
 
 // ===== A stand-in for the home page =====
 //
-// home.js touches very little of a browser: three elements by id, the form's fields,
+// crackform.js touches very little of a browser: three elements by id, the form's fields,
 // two event listeners, fetch, Worker, and navigator.hardwareConcurrency. This provides
 // exactly those, records what the script does with them, and runs the real pow.js and
-// home.js inside it.
+// crackform.js inside it.
 
 const solverBytes = readFileSync(join(repoRoot, "static/wasm/pow.wasm"));
 
@@ -116,8 +116,8 @@ function response(status, body) {
 // Load the page with `hashes` in the box. `challengeResponse` is what GET
 // /pow/challenge answers; `makeWorker` is what `new Worker(url)` constructs; `cores`
 // is what the browser reports as navigator.hardwareConcurrency, and null stands for a
-// browser that does not report one.
-function loadPage({ hashes, challengeResponse, makeWorker = createWorker, cores = 3 }) {
+// browser that does not report one; `without` names browser features to take away.
+function loadPage({ hashes, challengeResponse, makeWorker = createWorker, cores = 3, without = [] }) {
     const page = {
         fetched: [],
         workersStarted: 0,
@@ -151,7 +151,7 @@ function loadPage({ hashes, challengeResponse, makeWorker = createWorker, cores 
             page.statuses.push({ text, className: null });
         },
     };
-    // home.js sets the text and then the class; record the class against that text.
+    // crackform.js sets the text and then the class; record the class against that text.
     Object.defineProperty(status, "className", {
         get: () => page.statuses[page.statuses.length - 1].className,
         set: (className) => {
@@ -181,7 +181,7 @@ function loadPage({ hashes, challengeResponse, makeWorker = createWorker, cores 
     const context = createContext({
         document: {
             getElementById: (id) => {
-                assert.ok(id in elements, `home.js looked up an element the page does not have: ${id}`);
+                assert.ok(id in elements, `crackform.js looked up an element the page does not have: ${id}`);
                 return elements[id];
             },
         },
@@ -209,7 +209,11 @@ function loadPage({ hashes, challengeResponse, makeWorker = createWorker, cores 
         performance,
         console: { log: () => {} },
     });
-    for (const script of ["static/js/pow.js", "static/js/home.js"]) {
+    for (const feature of without) {
+        // WebAssembly is built into every context, and Worker was put there above.
+        runInContext(`delete globalThis.${feature}`, context);
+    }
+    for (const script of ["static/js/pow.js", "static/js/crackform.js"]) {
         runInContext(readFileSync(join(repoRoot, script), "utf8"), context, { filename: script });
     }
 
@@ -353,6 +357,42 @@ async function checkPage() {
         assert.equal(await page.settled, "error");
         assert.deepEqual(page.latestStatus(), {
             text: "Proof of work failed (proof-of-work worker failed: a challenge id must be 16 bytes, got 1). Please try again.",
+            className: "powstatus error",
+        });
+        assert.deepEqual(page.submissions, []);
+        assert.equal(page.button.disabled, false);
+    }
+
+    // A browser with WebAssembly or workers switched off cannot ever do the proof of
+    // work. It is told so once, specifically, and is not offered a button that can
+    // only fail: the button stays disabled and nothing listens for a submission.
+    for (const [feature, named] of [["WebAssembly", "WebAssembly"], ["Worker", "web workers"]]) {
+        const page = loadPage({ hashes: "abc", without: [feature], challengeResponse: () => response(200, EASY_CHALLENGE) });
+        assert.deepEqual(page.latestStatus(), {
+            text: `This browser has ${named} turned off, or does not support it. Submitting hashes needs it: your browser does a short computation in place of a captcha.`,
+            className: "powstatus error",
+        });
+        assert.equal(page.button.disabled, true, `${feature}: the button must stay disabled`);
+        assert.equal(page.listeners.form.submit, undefined, `${feature}: nothing may handle a submission`);
+        assert.deepEqual(page.fetched, []);
+    }
+
+    // A worker whose script cannot be fetched fails with an event that carries no
+    // message; the page must still say something meaningful.
+    {
+        const page = loadPage({
+            hashes: "abc",
+            challengeResponse: () => response(200, EASY_CHALLENGE),
+            makeWorker: () => {
+                const worker = { onmessage: null, onerror: null, terminate: () => {} };
+                worker.postMessage = () => setTimeout(() => worker.onerror({}), 0);
+                return worker;
+            },
+        });
+        page.pressSubmit();
+        assert.equal(await page.settled, "error");
+        assert.deepEqual(page.latestStatus(), {
+            text: "Proof of work failed (proof-of-work worker failed: the worker script could not be loaded). Please try again.",
             className: "powstatus error",
         });
         assert.deepEqual(page.submissions, []);

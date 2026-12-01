@@ -12,7 +12,7 @@ use axum::{
 
 use crate::libs::pow::{now_unix_seconds, ProofOfWork};
 
-/// The path the route is mounted at, and that `static/js/home.js` fetches.
+/// The path the route is mounted at, and that `static/js/crackform.js` fetches.
 pub const PATH: &str = "/pow/challenge";
 
 /// Issue a challenge.
@@ -183,11 +183,11 @@ mod tests {
     /// is not Rust, so nothing but a test can hold them together.
     #[test]
     fn the_home_page_script_fetches_this_path() {
-        let script = include_str!("../static/js/home.js");
+        let script = include_str!("../static/js/crackform.js");
         assert_eq!(
             script.matches(&format!("\"{PATH}\"")).count(),
             1,
-            "static/js/home.js must fetch {PATH}"
+            "static/js/crackform.js must fetch {PATH}"
         );
     }
 }

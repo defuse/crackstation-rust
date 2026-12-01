@@ -76,7 +76,7 @@ node dev/pow-node.mjs benchmark 8 6000   # 8 threads, about 6000 evaluations
 
 Eight threads is the most the page ever uses: an evaluation is limited by how fast a
 machine can move memory rather than by its core count, so beyond eight threads there is
-little left to gain (see `MAX_WORKERS` in `static/js/home.js` for the measurements).
+little left to gain (see `MAX_WORKERS` in `static/js/crackform.js` for the measurements).
 The browser also prints its own rate to the console after every solve.
 
 The browser runs the same Rust as the server, compiled to WebAssembly. The compiled

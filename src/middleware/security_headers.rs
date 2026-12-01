@@ -27,6 +27,19 @@ fn check_no_cache(path: &str) -> bool {
     }
 }
 
+/// Whether this path serves code the browser runs for the proof of work.
+///
+/// These responses are sent with `Cache-Control: no-cache`, which lets a browser keep
+/// its copy but makes it ask whether the copy is current before every use. Without it a
+/// browser decides for itself how long a file with only a `Last-Modified` date stays
+/// fresh -- commonly a tenth of the file's age, which for a script untouched for a year
+/// is over a month. After a deploy, a returning visitor would then run the old script
+/// against the new page, or solve the old puzzle for the new server, and be unable to
+/// submit anything until the copy happened to expire.
+fn is_client_code(path: &str) -> bool {
+    path.starts_with("/js/") || path.starts_with("/wasm/")
+}
+
 /// Tower layer for security headers
 /// The Content-Security-Policy sent with every response.
 ///
@@ -98,6 +111,7 @@ where
         // Resolved before the inner service runs, because the response no longer
         // carries the path.
         let is_no_cache_page = check_no_cache(req.uri().path());
+        let is_client_code = is_client_code(req.uri().path());
 
         Box::pin(async move {
             let mut response = inner.call(req).await?;
@@ -190,6 +204,15 @@ where
                 );
             }
 
+            // Scripts and the WebAssembly module must be revalidated before each use;
+            // see `is_client_code`.
+            if is_client_code {
+                response.headers_mut().insert(
+                    header::CACHE_CONTROL,
+                    "no-cache".parse().expect("valid header value"),
+                );
+            }
+
             // Allow belongs on a 405 and nowhere else. axum's MethodRouter stamps its
             // router-wide value (GET,HEAD,POST) onto any response from the method
             // fallback that does not already carry one, so the 404 that fallback returns
@@ -215,5 +238,72 @@ where
 
             Ok(response)
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use axum::routing::get;
+    use axum::Router;
+    use tower::ServiceExt;
+
+    /// A router with one handler behind the layer, answering every path used below.
+    async fn cache_control_for(path: &str) -> Option<String> {
+        let app = Router::new()
+            .route("/js/crackform.js", get(|| async { "script" }))
+            .route("/js/pow-worker.js", get(|| async { "script" }))
+            .route("/wasm/pow.wasm", get(|| async { "module" }))
+            .route("/css/main.css", get(|| async { "styles" }))
+            .route("/javascript.htm", get(|| async { "page" }))
+            .layer(SecurityHeadersLayer);
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri(path)
+                    .header(header::HOST, "crackstation.net")
+                    .body(Body::empty())
+                    .expect("a valid request"),
+            )
+            .await
+            .expect("the router is infallible");
+        assert_eq!(response.status(), StatusCode::OK, "{path}");
+
+        response
+            .headers()
+            .get(header::CACHE_CONTROL)
+            .map(|value| value.to_str().expect("ASCII").to_string())
+    }
+
+    /// The code a browser runs for the proof of work has to be revalidated before every
+    /// use, or a deploy leaves returning visitors running the previous version.
+    #[tokio::test]
+    async fn scripts_and_the_wasm_module_must_be_revalidated() {
+        for path in ["/js/crackform.js", "/js/pow-worker.js", "/wasm/pow.wasm"] {
+            assert_eq!(cache_control_for(path).await.as_deref(), Some("no-cache"), "{path}");
+        }
+    }
+
+    /// And nothing else is touched: stylesheets keep the browser's own caching, and a
+    /// page whose name merely starts like the script directory is not mistaken for it.
+    #[tokio::test]
+    async fn other_paths_are_left_to_default_caching() {
+        for path in ["/css/main.css", "/javascript.htm"] {
+            assert_eq!(cache_control_for(path).await, None, "{path}");
+        }
+    }
+
+    #[test]
+    fn only_the_script_and_wasm_directories_hold_client_code() {
+        assert!(is_client_code("/js/pow.js"));
+        assert!(is_client_code("/wasm/pow.wasm"));
+        assert!(!is_client_code("/"));
+        assert!(!is_client_code("/js"));
+        assert!(!is_client_code("/jsx/pow.js"));
+        assert!(!is_client_code("/css/main.css"));
+        assert!(!is_client_code("/pow/challenge"));
+        assert!(!is_client_code("/files/js/x"));
     }
 }

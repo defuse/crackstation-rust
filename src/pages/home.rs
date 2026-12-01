@@ -108,7 +108,7 @@ impl PageHandler for Handler {
     }
 }
 
-/// Form field carrying the challenge the browser solved. `static/js/home.js` fills it.
+/// Form field carrying the challenge the browser solved. `static/js/crackform.js` fills it.
 const POW_CHALLENGE_FIELD: &str = "pow-challenge";
 
 /// Form field carrying the nonces that solve it.
@@ -305,7 +305,7 @@ mod tests {
         assert_eq!(form_field(&form, "pow-challeng"), "");
     }
 
-    /// The form is the contract with `static/js/home.js`: it looks these elements up by
+    /// The form is the contract with `static/js/crackform.js`: it looks these elements up by
     /// id and name, fills the two hidden fields, and enables the button. A rename on
     /// one side only would leave a form nobody can submit, with no error anywhere.
     #[test]
@@ -341,7 +341,7 @@ mod tests {
                 r#"<p id="powstatus" class="powstatus" role="status"></p>"#,
             ),
             (r#"src="/js/pow.js""#, r#"<script src="/js/pow.js"></script>"#),
-            (r#"src="/js/home.js""#, r#"<script src="/js/home.js"></script>"#),
+            (r#"src="/js/crackform.js""#, r#"<script src="/js/crackform.js"></script>"#),
         ] {
             assert_eq!(line_containing(&html, needle), line);
         }
@@ -350,10 +350,10 @@ mod tests {
         // have to come after the form they look up.
         let position = |needle: &str| html.find(needle).expect("checked present above");
         assert!(position("</form>") < position(r#"src="/js/pow.js""#));
-        assert!(position(r#"src="/js/pow.js""#) < position(r#"src="/js/home.js""#));
+        assert!(position(r#"src="/js/pow.js""#) < position(r#"src="/js/crackform.js""#));
 
         // And the names the script uses are the names the handler reads.
-        let script = include_str!("../../static/js/home.js");
+        let script = include_str!("../../static/js/crackform.js");
         for lookup in [
             format!("form.elements[\"{POW_CHALLENGE_FIELD}\"]"),
             format!("form.elements[\"{POW_NONCES_FIELD}\"]"),
@@ -365,7 +365,7 @@ mod tests {
             assert_eq!(
                 script.matches(&lookup).count(),
                 1,
-                "static/js/home.js must contain {lookup}"
+                "static/js/crackform.js must contain {lookup}"
             );
         }
     }
@@ -375,7 +375,7 @@ mod tests {
     /// two hidden fields -- and what it fills in is what the server accepts.
     ///
     /// This is the whole client path short of a real browser: the JSON the challenge
-    /// route sends, `home.js` reading it, the workers solving it, and the field format
+    /// route sends, `crackform.js` reading it, the workers solving it, and the field format
     /// the handler parses.
     #[test]
     fn the_page_script_submits_a_proof_of_work_the_server_accepts() {

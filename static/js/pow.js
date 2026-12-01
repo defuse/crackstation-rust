@@ -1,5 +1,5 @@
 // Solves a proof-of-work challenge by running static/js/pow-worker.js on several
-// threads at once. No DOM in here: static/js/home.js supplies the workers and shows
+// threads at once. No DOM in here: static/js/crackform.js supplies the workers and shows
 // the progress, and dev/pow-node.mjs drives this same file under Node for the tests.
 "use strict";
 
@@ -73,7 +73,10 @@ function solveProofOfWork(options) {
                 workers.push(worker);
                 worker.onmessage = onMessage;
                 worker.onerror = function (event) {
-                    fail(event.message);
+                    // An exception thrown in the worker arrives with its message. A
+                    // worker whose script could not be fetched arrives as a bare event
+                    // with none.
+                    fail(event.message || "the worker script could not be loaded");
                 };
                 worker.postMessage({
                     module: options.module,
