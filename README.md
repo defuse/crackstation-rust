@@ -57,40 +57,16 @@ cargo run
 
 #### Proof of Work
 
-Submitting hashes requires a proof of work in place of a captcha: when the visitor
-presses "Crack Hashes", the page fetches a challenge from `/pow/challenge`, the browser
-finds four nonces that solve an Argon2id puzzle for it, and the form is submitted with
-the answer. `src/libs/pow.rs` documents the protocol and what the server stores;
-`pow/core` is the puzzle itself.
+Submitting hashes requires a proof of work, which the browser computes with the Rust in
+`pow/` compiled to WebAssembly. `src/libs/pow.rs` documents how it works.
 
-The cost is the constant `DIFFICULTY` in `src/libs/pow.rs`: the average number of
-Argon2 evaluations per submission, currently 1024. It is compiled in rather than
-configured, so there is nothing to set in the environment and the dev server enforces
-exactly what production does. To choose a different value, measure how many evaluations
-per second the hardware you are targeting manages and multiply by the solve time you
-want:
-
-```bash
-node dev/pow-node.mjs benchmark 8 6000   # 8 threads, about 6000 evaluations
-```
-
-Eight threads is the most the page ever uses: an evaluation is limited by how fast a
-machine can move memory rather than by its core count, so beyond eight threads there is
-little left to gain (see `MAX_WORKERS` in `static/js/crackform.js` for the measurements).
-The browser also prints its own rate to the console after every solve.
-
-The browser runs the same Rust as the server, compiled to WebAssembly. The compiled
-module is committed as `static/wasm/pow.wasm`, because the deployment builds with a
-plain `cargo build`. After changing anything under `pow/`, rebuild and commit it:
+The compiled module is committed as `static/wasm/pow.wasm`. After changing anything
+under `pow/`, rebuild and commit it:
 
 ```bash
 rustup target add wasm32-unknown-unknown   # once
 dev/build-pow-wasm.sh
 ```
-
-`cargo test` needs [Node.js](https://nodejs.org) on the `PATH`: one test runs the
-page's real JavaScript and the committed module under Node and checks that the server
-accepts what they produce, which is what catches a module that was not rebuilt.
 
 The `dev/setup-test-data.sh` script creates a 91-word wordlist and builds all 17
 indexes the server registers. These are tiny (~1 KB each) compared to the 190GB
@@ -120,9 +96,7 @@ While the server and database are running, in another terminal, `cd` into
 cd ../crackstation-tester
 ```
 
-The tester submits most of its hashes without doing the proof of work, using a bypass
-key it reads from a gitignored file (the "captcha" in the names predates the proof of
-work). Generate it once
+The tester reads its captcha bypass key from a gitignored file. Generate it once
 (if it doesn't already exist):
 
 ```bash
