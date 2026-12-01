@@ -1,4 +1,4 @@
-// One proof-of-work search thread. static/js/pow.js starts one of these per core.
+// One proof-of-work search thread. static/js/pow.js starts several of these at once.
 //
 // The puzzle itself is the Rust in pow/core, compiled to static/wasm/pow.wasm; this
 // file only feeds it nonces. Each worker owns a disjoint range of them -- worker N
@@ -12,16 +12,20 @@
 // where `evaluations` is how many nonces it has tried since its last message and
 // `nonce` is one that solves the puzzle, or null if that batch found none.
 //
-// The loop below never returns to the event loop. That is deliberate: the page stops
-// a worker by terminating it, and a worker that paused to listen would only be slower.
+// The search returns to the event loop after every batch instead of looping without
+// pause, and that matters more than it looks. The page stops a worker by terminating
+// it, and a browser can only do that promptly to a worker that yields: Chrome gives one
+// that never does a two-second grace period before forcing it, so a solve that took a
+// second kept every thread running flat out for two more after it had finished.
 "use strict";
 
 // What search() returns when no nonce in the batch solved the puzzle.
 const NOT_FOUND = 0xFFFFFFFF;
 
-// Nonces tried per call into WebAssembly. Small, so the page's progress and its
-// evaluation count stay current; the call overhead is nothing next to one evaluation.
-const BATCH_SIZE = 4;
+// Nonces tried between returns to the event loop. One, so a terminated worker stops
+// within a single evaluation; yielding costs nothing measurable next to the evaluation
+// itself, which takes over ten milliseconds.
+const BATCH_SIZE = 1;
 
 // How many nonces each worker owns.
 const NONCES_PER_WORKER = 4294967296;
@@ -82,7 +86,12 @@ self.onmessage = function (event) {
     const firstNonce = job.workerIndex * NONCES_PER_WORKER;
     let nextNonce = firstNonce;
 
-    for (;;) {
+    // A message to ourselves is how the next batch is scheduled: unlike a timer it is
+    // delivered with no minimum delay, and unlike a loop it lets the worker be stopped
+    // in between.
+    const next = new MessageChannel();
+
+    function searchBatch() {
         if (nextNonce + BATCH_SIZE > firstNonce + NONCES_PER_WORKER) {
             throw new Error("proof-of-work worker exhausted its nonce range");
         }
@@ -104,7 +113,12 @@ self.onmessage = function (event) {
             self.postMessage({ evaluations: offset + 1, nonce: nextNonce + offset });
             nextNonce += offset + 1;
         }
+
+        next.port2.postMessage(null);
     }
+
+    next.port1.onmessage = searchBatch;
+    searchBatch();
 };
 
 // The job could not be delivered -- in practice, a browser that cannot hand a compiled

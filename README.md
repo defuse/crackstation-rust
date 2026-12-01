@@ -70,10 +70,13 @@ deployment's value. To choose a production value, measure how many evaluations p
 second the hardware you are targeting manages and multiply by the solve time you want:
 
 ```bash
-node dev/pow-node.mjs benchmark 32 6000   # 32 threads, about 6000 evaluations
+node dev/pow-node.mjs benchmark 8 6000   # 8 threads, about 6000 evaluations
 ```
 
-The browser also prints its own rate to the console after every solve.
+Eight threads is the most the page ever uses: an evaluation is limited by how fast a
+machine can move memory rather than by its core count, so beyond eight threads there is
+little left to gain (see `MAX_WORKERS` in `static/js/home.js` for the measurements). The browser also
+prints its own rate to the console after every solve.
 
 The browser runs the same Rust as the server, compiled to WebAssembly. The compiled
 module is committed as `static/wasm/pow.wasm`, because the deployment builds with a

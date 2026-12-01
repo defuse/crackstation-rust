@@ -113,8 +113,10 @@ function response(status, body) {
 }
 
 // Load the page with `hashes` in the box. `challengeResponse` is what GET
-// /pow/challenge answers; `makeWorker` is what `new Worker(url)` constructs.
-function loadPage({ hashes, challengeResponse, makeWorker = createWorker }) {
+// /pow/challenge answers; `makeWorker` is what `new Worker(url)` constructs; `cores`
+// is what the browser reports as navigator.hardwareConcurrency, and null stands for a
+// browser that does not report one.
+function loadPage({ hashes, challengeResponse, makeWorker = createWorker, cores = 3 }) {
     const page = {
         fetched: [],
         workersStarted: 0,
@@ -187,7 +189,7 @@ function loadPage({ hashes, challengeResponse, makeWorker = createWorker }) {
                 page.listeners.window[type] = listener;
             },
         },
-        navigator: { hardwareConcurrency: 3 },
+        navigator: cores === null ? {} : { hardwareConcurrency: cores },
         fetch: async (url, options) => {
             page.fetched.push({ url, cache: options.cache });
             if (url === "/pow/challenge") {
@@ -307,6 +309,17 @@ async function checkPage() {
         assert.equal(await page.settled, "submitted");
         assert.equal(page.submissions.length, 2);
         assert.deepEqual(page.fetched.slice(2), [{ url: "/pow/challenge", cache: "no-store" }]);
+    }
+
+    // The number of workers follows the core count up to a cap of eight, past which
+    // more threads were measured to solve no faster; a browser that reports no core
+    // count gets four.
+    for (const [cores, expectedWorkers] of [[1, 1], [8, 8], [9, 8], [32, 8], [null, 4]]) {
+        const page = loadPage({ hashes: "abc", cores, challengeResponse: () => response(200, EASY_CHALLENGE) });
+        page.pressSubmit();
+        assert.equal(await page.settled, "submitted");
+        assert.equal(page.workersStarted, expectedWorkers, `${cores} cores`);
+        assertWellFormedNonces(page.submissions[0].nonces);
     }
 
     // The server will not issue a challenge: say so, and leave the form usable.

@@ -2,7 +2,7 @@
 //
 // Pressing "Crack Hashes" does not submit the form straight away. This script fetches
 // a challenge from the server, has the browser solve it (about a second of work on a
-// desktop, spread across every core), puts the answer in the form's two hidden fields
+// desktop, on up to eight threads), puts the answer in the form's two hidden fields
 // and then submits. The server will not look up a submission without one; it is what
 // stands where a captcha used to.
 //
@@ -20,9 +20,14 @@
     const SOLVER_URL = "/wasm/pow.wasm";
     const WORKER_URL = "/js/pow-worker.js";
 
-    // Each worker holds 17 MiB, so this bounds the solver's memory at about 1 GB on a
-    // machine with more threads than anyone browses on.
-    const MAX_WORKERS = 64;
+    // Past this, more threads buy almost nothing. Each evaluation streams through
+    // 16 MiB of memory, so what limits a machine is how fast it can move memory rather
+    // than how many cores it has. Measured in Chrome on a 16-core, 32-thread desktop
+    // with dual-channel memory, in evaluations a second: 4 workers manage about 335,
+    // 8 about 590, 12 about 660, 16 about 630, and 32 about 550. Eight gets nine
+    // tenths of the best this machine can do while leaving most of it idle, and bounds
+    // the solver's memory at 8 x 17 MiB.
+    const MAX_WORKERS = 8;
 
     const form = document.getElementById("crackform");
     const hashes = form.elements["hashes"];
@@ -78,8 +83,9 @@
     }
 
     function workerCount() {
-        // Some browsers do not report a core count; four threads is a guess that is
-        // useful on anything and excessive on nothing.
+        // One per logical core, up to the cap. Some browsers do not report a core
+        // count; four threads is a guess that is useful on anything and excessive on
+        // nothing.
         return Math.min(navigator.hardwareConcurrency || 4, MAX_WORKERS);
     }
 
