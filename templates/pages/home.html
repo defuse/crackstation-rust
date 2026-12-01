@@ -7,22 +7,26 @@
     Enter up to 20 non-salted hashes, one per line:
 </p>
 
-<script src="/js/home.js"></script>
-
-<!-- Hash cracking form. Paste box left, captcha and submit together on the right:
-     keeping those two adjacent is why this is not a full-width textarea with the
-     button beneath it. -->
-<form action="/" method="post">
+<!-- Hash cracking form. Paste box left, submit and its status line on the right.
+     The two hidden fields carry the proof of work, which /js/home.js computes when the
+     button is pressed; the button starts disabled and that script enables it. -->
+<form id="crackform" action="/" method="post">
 <div class="io">
     <div class="field">
         <textarea name="hashes" spellcheck="false">{{ submitted_hashes }}</textarea>
     </div>
     <div class="side">
-        <div class="g-recaptcha" data-theme="dark" data-sitekey="{{ ctx.recaptcha_site_key }}" data-callback="onRecaptchaChecked" data-expired-callback="onRecaptchaExpired"></div>
+        <input type="hidden" name="pow-challenge" value="" />
+        <input type="hidden" name="pow-nonces" value="" />
         <input id="submitbutton" type="submit" name="crack" value="Crack Hashes" disabled />
+        <p id="powstatus" class="powstatus" role="status"></p>
+        <noscript><p class="powstatus">JavaScript is required to submit hashes: your browser does a short computation in place of a captcha.</p></noscript>
     </div>
 </div>
 </form>
+
+<script src="/js/pow.js"></script>
+<script src="/js/home.js"></script>
 
 <!-- Supported hash types, directly under the input: the first thing a visitor needs
      in order to know what to paste. -->

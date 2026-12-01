@@ -13,14 +13,13 @@ pub struct PageContext {
     pub page_info: &'static PageInfo,
     pub client_ip: String,
     pub hit_counts: HitCounts,
-    /// CAPTCHA bypass header (256-bit secret) for automated testing
+    /// The `X-Captcha-Bypass` header (256-bit secret), which lets the automated tester
+    /// submit without doing the proof of work. The name predates the proof of work.
     pub captcha_bypass_header: Option<BypassSecret>,
     /// Query string from the URL (without leading ?)
     pub query_string: Option<String>,
     /// URL prefix for building absolute URLs (e.g., "https://crackstation.net" or "http://localhost:3000")
     pub url_prefix: String,
-    /// reCAPTCHA site key for the client-side widget
-    pub recaptcha_site_key: &'static str,
 }
 
 impl PageContext {
@@ -29,10 +28,10 @@ impl PageContext {
     }
 }
 
-/// The captcha bypass header, carried so that printing it does not disclose it.
+/// The proof-of-work bypass header, carried so that printing it does not disclose it.
 ///
-/// `PageContext` derives `Debug`, and this field is a 256-bit shared secret that grants
-/// captcha bypass to anyone holding it. Any `{:?}` of the context -- a `tracing` field, a
+/// `PageContext` derives `Debug`, and this field is a 256-bit shared secret that lets
+/// anyone holding it submit without doing the proof of work. Any `{:?}` of the context -- a `tracing` field, a
 /// panic message, a debugger -- would have written it wherever that output goes. The
 /// redaction lives on the value rather than on `PageContext`'s `Debug` impl so that it
 /// travels with the secret, and so that a future field added to the context cannot

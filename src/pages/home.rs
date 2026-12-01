@@ -1,6 +1,9 @@
 //! Home page handler — hash cracking form (GET) and crack submission (POST).
 
+use std::borrow::Cow;
+
 use askama::Template;
+use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use sha2::{Sha256, Digest};
 use subtle::ConstantTimeEq;
@@ -10,6 +13,7 @@ use crate::context::PageContext;
 use crate::cracking::{self, CrackResult};
 use crate::handler::{BoxFuture, PageHandler, PostBody};
 use crate::libs;
+use crate::libs::pow::Rejection;
 
 pub struct Handler;
 
@@ -32,56 +36,10 @@ impl PageHandler for Handler {
 
     fn post(&self, ctx: PageContext, state: &AppState, body: PostBody) -> BoxFuture {
         let oracle = state.oracle.clone();
-        let serves_test_site_key = state.serves_test_site_key();
+        let pow = state.pow.clone();
         Box::pin(async move {
             let form_data = form_urlencoded::parse(&body.0).collect::<Vec<_>>();
-
-            let hashes_raw = form_data
-                .iter()
-                .find(|(k, _)| k == "hashes")
-                .map(|(_, v)| v.to_string())
-                .unwrap_or_default();
-
-            let recaptcha_response = form_data
-                .iter()
-                .find(|(k, _)| k == "g-recaptcha-response")
-                .map(|(_, v)| v.to_string())
-                .unwrap_or_default();
-
-            // Check captcha: either verify with Google or accept bypass header
-            if !is_captcha_bypassed(&ctx) {
-                match libs::recaptcha::verify(
-                    &recaptcha_response,
-                    &ctx.client_ip,
-                    serves_test_site_key,
-                )
-                .await
-                {
-                    Ok(true) => {} // passed
-                    Ok(false) => {
-                        return HomePage {
-                            ctx,
-                            results: None,
-                            error: Some("Incorrect captcha. Please try again.".to_string()),
-                            submitted_hashes: hashes_raw,
-                        }
-                        .into_response();
-                    }
-                    Err(e) => {
-                        tracing::error!("reCAPTCHA verification failed: {:#}", e);
-                        return HomePage {
-                            ctx,
-                            results: None,
-                            error: Some(
-                                "Could not verify captcha (server error). Please try again."
-                                    .to_string(),
-                            ),
-                            submitted_hashes: hashes_raw,
-                        }
-                        .into_response();
-                    }
-                }
-            }
+            let hashes_raw = form_field(&form_data, "hashes");
 
             // Parse hashes: normalize line endings, split, trim, filter empty
             let normalized = hashes_raw.replace("\r\n", "\n").replace('\r', "\n");
@@ -91,6 +49,10 @@ impl PageHandler for Handler {
                 .filter(|h| !h.is_empty())
                 .collect();
 
+            // The two answers that need no lookup come before the proof of work is
+            // redeemed, so that a visitor who pasted twenty-one hashes is told so
+            // without also losing the work their browser just did. Neither reveals
+            // anything or costs anything, so there is nothing for the gate to protect.
             if hashes.len() > 20 {
                 return HomePage {
                     ctx,
@@ -111,6 +73,28 @@ impl PageHandler for Handler {
                 .into_response();
             }
 
+            // The gate: a lookup has to be paid for with a proof of work, unless the
+            // request carries the tester's bypass secret.
+            if !is_captcha_bypassed(&ctx) {
+                let redeemed = pow.redeem(
+                    &form_field(&form_data, POW_CHALLENGE_FIELD),
+                    &form_field(&form_data, POW_NONCES_FIELD),
+                    libs::pow::now_unix_seconds(),
+                );
+                if let Err(rejection) = redeemed {
+                    return (
+                        rejection_status(rejection),
+                        HomePage {
+                            ctx,
+                            results: None,
+                            error: Some(rejection_message(rejection).to_string()),
+                            submitted_hashes: hashes_raw,
+                        },
+                    )
+                        .into_response();
+                }
+            }
+
             let results = cracking::crack_hashes(&oracle, &hashes);
 
             HomePage {
@@ -124,11 +108,72 @@ impl PageHandler for Handler {
     }
 }
 
-/// SHA256 hash of the captcha bypass key (stored in crackstation-tester/secrets/captcha-bypass-key.txt).
+/// Form field carrying the challenge the browser solved. `static/js/home.js` fills it.
+const POW_CHALLENGE_FIELD: &str = "pow-challenge";
+
+/// Form field carrying the nonces that solve it.
+const POW_NONCES_FIELD: &str = "pow-nonces";
+
+/// The value of a form field, or the empty string when the form does not have it.
+///
+/// Absent and empty are deliberately the same thing here: every field is one a browser
+/// either fills in or leaves blank, and each caller treats a blank as "not provided".
+fn form_field(form_data: &[(Cow<'_, str>, Cow<'_, str>)], name: &str) -> String {
+    form_data
+        .iter()
+        .find(|(key, _)| key == name)
+        .map(|(_, value)| value.to_string())
+        .unwrap_or_default()
+}
+
+/// What to tell a visitor whose proof of work was not accepted.
+///
+/// A malformed, forged or wrong proof of work all get one message: the difference
+/// matters to the log, where each is counted separately, but a real browser produces
+/// none of them, and whoever does needs no help telling them apart.
+fn rejection_message(rejection: Rejection) -> &'static str {
+    match rejection {
+        Rejection::Missing => {
+            "Proof of work missing. JavaScript must be enabled to submit hashes."
+        }
+        Rejection::Malformed | Rejection::Forged | Rejection::WrongSolution => {
+            "Proof of work was not valid. Please try again."
+        }
+        Rejection::Expired => "Proof of work expired. Please try again.",
+        Rejection::AlreadySpent => {
+            "This proof of work has already been used. Please submit again."
+        }
+        Rejection::Busy => {
+            "The server is too busy to accept submissions right now. Please try again in a \
+             few minutes."
+        }
+    }
+}
+
+/// The status a rejected submission is answered with.
+///
+/// Everything the submitter got wrong is a 200 carrying an error message, as the form's
+/// other errors are. A full spent set is the server's condition rather than the
+/// submitter's, and says so.
+fn rejection_status(rejection: Rejection) -> StatusCode {
+    match rejection {
+        Rejection::Busy => StatusCode::SERVICE_UNAVAILABLE,
+        Rejection::Missing
+        | Rejection::Malformed
+        | Rejection::Forged
+        | Rejection::Expired
+        | Rejection::AlreadySpent
+        | Rejection::WrongSolution => StatusCode::OK,
+    }
+}
+
+/// SHA256 hash of the proof-of-work bypass key (stored in
+/// crackstation-tester/secrets/captcha-bypass-key.txt; the names predate the proof of work).
 /// To recompute: printf '%s' "$(cat crackstation-tester/secrets/captcha-bypass-key.txt)" | sha256sum
 const CAPTCHA_BYPASS_KEY_HASH: &str = "37eea42865627aaa4a298cbdae055021298906e2a069983d15ea046e3846edea";
 
-/// Check if the captcha bypass header contains the correct key.
+/// Check if the `X-Captcha-Bypass` header contains the correct key, which exempts the
+/// request from the proof of work.
 ///
 /// SECURITY: The server only stores the SHA256 hash of the key. The raw key
 /// lives only in the tester's gitignored secrets/ directory. Comparison uses
@@ -173,7 +218,7 @@ mod tests {
         );
     }
 
-    /// Empty header must not bypass captcha.
+    /// Empty header must not bypass the proof of work.
     #[test]
     fn empty_key_does_not_match() {
         assert_ne!(
@@ -181,6 +226,198 @@ mod tests {
             CAPTCHA_BYPASS_KEY_HASH,
             "Empty string should not match CAPTCHA_BYPASS_KEY_HASH"
         );
+    }
+
+    /// Every reason a proof of work can be refused, with the exact words and status the
+    /// visitor gets. Written out per variant rather than looped over a shared table, so
+    /// adding a variant without deciding what to tell the visitor fails to compile in
+    /// `rejection_message` and is noticed here.
+    #[test]
+    fn every_rejection_has_its_own_message_and_status() {
+        let answers: Vec<(Rejection, &str, StatusCode)> = Rejection::ALL
+            .into_iter()
+            .map(|rejection| (rejection, rejection_message(rejection), rejection_status(rejection)))
+            .collect();
+
+        assert_eq!(
+            answers,
+            vec![
+                (
+                    Rejection::Missing,
+                    "Proof of work missing. JavaScript must be enabled to submit hashes.",
+                    StatusCode::OK
+                ),
+                (
+                    Rejection::Malformed,
+                    "Proof of work was not valid. Please try again.",
+                    StatusCode::OK
+                ),
+                (
+                    Rejection::Forged,
+                    "Proof of work was not valid. Please try again.",
+                    StatusCode::OK
+                ),
+                (
+                    Rejection::Expired,
+                    "Proof of work expired. Please try again.",
+                    StatusCode::OK
+                ),
+                (
+                    Rejection::AlreadySpent,
+                    "This proof of work has already been used. Please submit again.",
+                    StatusCode::OK
+                ),
+                (
+                    Rejection::WrongSolution,
+                    "Proof of work was not valid. Please try again.",
+                    StatusCode::OK
+                ),
+                (
+                    Rejection::Busy,
+                    "The server is too busy to accept submissions right now. Please try again \
+                     in a few minutes.",
+                    StatusCode::SERVICE_UNAVAILABLE
+                ),
+            ]
+        );
+    }
+
+    /// A field is read by exact name, the first occurrence wins, and one the form does
+    /// not carry reads as empty -- which the gate then treats as a missing proof of work.
+    #[test]
+    fn form_fields_are_read_by_exact_name() {
+        let form: Vec<_> = form_urlencoded::parse(
+            b"hashes=abc&pow-challenge=first&pow-challenge=second&pow-nonces=1%2C2%2C3%2C4&empty=",
+        )
+        .collect();
+
+        assert_eq!(form_field(&form, "hashes"), "abc");
+        assert_eq!(form_field(&form, POW_CHALLENGE_FIELD), "first");
+        assert_eq!(form_field(&form, POW_NONCES_FIELD), "1,2,3,4");
+        assert_eq!(form_field(&form, "empty"), "");
+        assert_eq!(form_field(&form, "absent"), "");
+        assert_eq!(form_field(&form, "pow-challeng"), "");
+    }
+
+    /// The form is the contract with `static/js/home.js`: it looks these elements up by
+    /// id and name, fills the two hidden fields, and enables the button. A rename on
+    /// one side only would leave a form nobody can submit, with no error anywhere.
+    #[test]
+    fn the_form_carries_everything_the_proof_of_work_script_needs() {
+        let html = HomePage {
+            ctx: home_context(),
+            results: None,
+            error: None,
+            submitted_hashes: String::new(),
+        }
+        .render()
+        .expect("home page must render");
+
+        for (needle, line) in [
+            (
+                "<form",
+                r#"<form id="crackform" action="/" method="post">"#,
+            ),
+            (
+                r#"name="pow-challenge""#,
+                r#"<input type="hidden" name="pow-challenge" value="" />"#,
+            ),
+            (
+                r#"name="pow-nonces""#,
+                r#"<input type="hidden" name="pow-nonces" value="" />"#,
+            ),
+            (
+                r#"id="submitbutton""#,
+                r#"<input id="submitbutton" type="submit" name="crack" value="Crack Hashes" disabled />"#,
+            ),
+            (
+                r#"id="powstatus""#,
+                r#"<p id="powstatus" class="powstatus" role="status"></p>"#,
+            ),
+            (r#"src="/js/pow.js""#, r#"<script src="/js/pow.js"></script>"#),
+            (r#"src="/js/home.js""#, r#"<script src="/js/home.js"></script>"#),
+        ] {
+            assert_eq!(line_containing(&html, needle), line);
+        }
+
+        // The solver has to be defined before the script that calls it runs, and both
+        // have to come after the form they look up.
+        let position = |needle: &str| html.find(needle).expect("checked present above");
+        assert!(position("</form>") < position(r#"src="/js/pow.js""#));
+        assert!(position(r#"src="/js/pow.js""#) < position(r#"src="/js/home.js""#));
+
+        // And the names the script uses are the names the handler reads.
+        let script = include_str!("../../static/js/home.js");
+        for lookup in [
+            format!("form.elements[\"{POW_CHALLENGE_FIELD}\"]"),
+            format!("form.elements[\"{POW_NONCES_FIELD}\"]"),
+            "form.elements[\"hashes\"]".to_string(),
+            "document.getElementById(\"crackform\")".to_string(),
+            "document.getElementById(\"submitbutton\")".to_string(),
+            "document.getElementById(\"powstatus\")".to_string(),
+        ] {
+            assert_eq!(
+                script.matches(&lookup).count(),
+                1,
+                "static/js/home.js must contain {lookup}"
+            );
+        }
+    }
+
+    /// The page's own script, run against a stand-in for the form: it fetches the
+    /// challenge this server issued, solves it with the real solver, and fills in the
+    /// two hidden fields -- and what it fills in is what the server accepts.
+    ///
+    /// This is the whole client path short of a real browser: the JSON the challenge
+    /// route sends, `home.js` reading it, the workers solving it, and the field format
+    /// the handler parses.
+    #[test]
+    fn the_page_script_submits_a_proof_of_work_the_server_accepts() {
+        use crate::libs::pow::{browser, Accepted, Difficulty, ProofOfWork};
+
+        let pow = ProofOfWork::new(Difficulty::parse("16"));
+        let issued = pow.issue(1_800_000_000);
+
+        let printed = browser::run(&["submit", &issued.to_json()]);
+        let fields: Vec<&str> = printed.lines().collect();
+        assert_eq!(fields.len(), 2, "expected the challenge and the nonces, got {printed:?}");
+        assert_eq!(fields[0], issued.token, "the page must send the challenge back unchanged");
+
+        assert_eq!(
+            pow.redeem(fields[0], fields[1], 1_800_000_001),
+            Ok(Accepted { age_seconds: 1 })
+        );
+    }
+
+    /// Everything else the page script has to get right, checked by
+    /// `dev/pow-node.mjs check-page`: it does nothing until the button is pressed,
+    /// refuses an empty form, ignores a second press mid-solve, reports a server or
+    /// worker failure and recovers from it, and resets when restored from the
+    /// back/forward cache. The assertions are in that file; this fails if any does.
+    #[test]
+    fn the_page_script_handles_everything_but_the_working_path() {
+        assert_eq!(crate::libs::pow::browser::run(&["check-page"]), "ok\n");
+    }
+
+    /// Nothing on the page may come from another origin: the Content-Security-Policy no
+    /// longer allows any, and the privacy policy says there is none.
+    #[test]
+    fn the_home_page_loads_nothing_from_a_third_party() {
+        let html = HomePage {
+            ctx: home_context(),
+            results: None,
+            error: None,
+            submitted_hashes: String::new(),
+        }
+        .render()
+        .expect("home page must render");
+
+        let external_sources: Vec<&str> = html
+            .lines()
+            .filter(|line| line.contains("src=\"http") || line.contains("src='http"))
+            .collect();
+        assert_eq!(external_sources, Vec::<&str>::new());
+        assert_eq!(html.matches("recaptcha").count(), 0);
     }
 
     /// A payload exercising every character Askama's HTML escaper rewrites.
@@ -205,7 +442,6 @@ mod tests {
             captcha_bypass_header: None,
             query_string: None,
             url_prefix: "https://crackstation.net".to_string(),
-            recaptcha_site_key: crate::app_state::PRODUCTION_RECAPTCHA_SITE_KEY,
         }
     }
 

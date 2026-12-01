@@ -1,15 +1,154 @@
-// Enables the submit button once the reCAPTCHA checkbox is solved, and disables it
-// again when the token expires. Google's api.js calls these by name, wired up through
-// the data-callback / data-expired-callback attributes on the widget.
+// The cracking form's proof of work.
+//
+// Pressing "Crack Hashes" does not submit the form straight away. This script fetches
+// a challenge from the server, has the browser solve it (about a second of work on a
+// desktop, spread across every core), puts the answer in the form's two hidden fields
+// and then submits. The server will not look up a submission without one; it is what
+// stands where a captcha used to.
+//
+// Nothing is fetched and nothing is computed until the button is pressed, so a tab
+// left open costs nothing and can never be holding a challenge that has expired.
 //
 // This lives in a file rather than inline in home.html so the Content-Security-Policy
 // can allow scripts with `script-src 'self'` and no `'unsafe-inline'`. Inlining it again
 // would silently stop it running: the button would never enable and nobody could submit
 // a hash.
-function onRecaptchaChecked() {
-    document.getElementById("submitbutton").disabled = false;
-}
+"use strict";
 
-function onRecaptchaExpired() {
-    document.getElementById("submitbutton").disabled = true;
-}
+(function () {
+    const CHALLENGE_URL = "/pow/challenge";
+    const SOLVER_URL = "/wasm/pow.wasm";
+    const WORKER_URL = "/js/pow-worker.js";
+
+    // Each worker holds 17 MiB, so this bounds the solver's memory at about 1 GB on a
+    // machine with more threads than anyone browses on.
+    const MAX_WORKERS = 64;
+
+    const form = document.getElementById("crackform");
+    const hashes = form.elements["hashes"];
+    const challengeField = form.elements["pow-challenge"];
+    const noncesField = form.elements["pow-nonces"];
+    const button = document.getElementById("submitbutton");
+    const status = document.getElementById("powstatus");
+
+    // The compiled solver, kept so a second submission does not download it again.
+    let solverModule = null;
+    let busy = false;
+
+    function show(message, isError) {
+        status.textContent = message;
+        status.className = isError ? "powstatus error" : "powstatus";
+    }
+
+    function reset() {
+        busy = false;
+        button.disabled = false;
+        challengeField.value = "";
+        noncesField.value = "";
+        show("", false);
+    }
+
+    async function fetchOk(url, cache) {
+        const response = await fetch(url, { cache: cache });
+        if (!response.ok) {
+            throw new Error(url + " answered " + response.status);
+        }
+        return response;
+    }
+
+    async function fetchChallenge() {
+        // Never from a cache: a challenge works once.
+        return (await fetchOk(CHALLENGE_URL, "no-store")).json();
+    }
+
+    async function loadSolver() {
+        if (solverModule === null) {
+            const bytes = await (await fetchOk(SOLVER_URL, "default")).arrayBuffer();
+            solverModule = await WebAssembly.compile(bytes);
+        }
+        return solverModule;
+    }
+
+    function hexToBytes(hex) {
+        const bytes = new Uint8Array(hex.length / 2);
+        for (let index = 0; index < bytes.length; index++) {
+            bytes[index] = parseInt(hex.substr(index * 2, 2), 16);
+        }
+        return bytes;
+    }
+
+    function workerCount() {
+        // Some browsers do not report a core count; four threads is a guess that is
+        // useful on anything and excessive on nothing.
+        return Math.min(navigator.hardwareConcurrency || 4, MAX_WORKERS);
+    }
+
+    async function solveAndSubmit() {
+        show("Preparing proof of work…", false);
+        const loaded = await Promise.all([fetchChallenge(), loadSolver()]);
+        const challenge = loaded[0];
+        const module = loaded[1];
+
+        show("Computing proof of work… 0 of " + challenge.solutions, false);
+        const solved = await solveProofOfWork({
+            module: module,
+            challengeId: hexToBytes(challenge.id),
+            difficulty: challenge.difficulty,
+            solutionsRequired: challenge.solutions,
+            workerCount: workerCount(),
+            createWorker: function () {
+                return new Worker(WORKER_URL);
+            },
+            onProgress: function (found) {
+                show("Computing proof of work… " + found + " of " + challenge.solutions, false);
+            },
+        });
+
+        // For calibrating POW_DIFFICULTY: the rate is what this machine manages, so
+        // the difficulty for a target time is the rate multiplied by that time.
+        console.log(
+            "Proof of work: " + solved.evaluations + " evaluations in " +
+            Math.round(solved.milliseconds) + " ms on " + workerCount() + " workers (" +
+            Math.round(solved.evaluations * 1000 / solved.milliseconds) + " evaluations/s)"
+        );
+
+        challengeField.value = challenge.challenge;
+        noncesField.value = solved.nonces.join(",");
+        show("Submitting…", false);
+        // submit() does not fire the submit event, so this goes to the server rather
+        // than back into the handler below.
+        form.submit();
+    }
+
+    form.addEventListener("submit", function (event) {
+        // Always handled here: the only submission that reaches the server is the
+        // form.submit() above, made once the proof of work is in the form.
+        event.preventDefault();
+        if (busy) {
+            return;
+        }
+        if (hashes.value.trim() === "") {
+            show("Enter at least one hash.", true);
+            return;
+        }
+
+        busy = true;
+        button.disabled = true;
+        solveAndSubmit().catch(function (error) {
+            reset();
+            show("Proof of work failed (" + error.message + "). Please try again.", true);
+        });
+    });
+
+    // A page restored from the back/forward cache comes back exactly as it was left:
+    // button disabled, mid-submission, holding a proof of work that has been spent.
+    window.addEventListener("pageshow", function (event) {
+        if (event.persisted) {
+            reset();
+        }
+    });
+
+    // The button is disabled in the markup and enabled here, so that without
+    // JavaScript it is visibly unusable rather than a button that produces an error.
+    reset();
+})();

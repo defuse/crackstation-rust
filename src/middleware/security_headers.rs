@@ -33,12 +33,12 @@ fn check_no_cache(path: &str) -> bool {
 /// Kept as a constant so the integration tests can assert the exact string a browser
 /// receives, rather than a substring of it.
 const CONTENT_SECURITY_POLICY: &str = "default-src 'none'; \
-script-src 'self' https://www.google.com https://www.gstatic.com; \
+script-src 'self' 'wasm-unsafe-eval'; \
 style-src 'self' 'unsafe-inline'; \
-img-src 'self' data: https://www.google.com https://www.gstatic.com; \
+img-src 'self' data:; \
 font-src 'self'; \
-connect-src 'self' https://www.google.com; \
-frame-src https://www.google.com; \
+connect-src 'self'; \
+worker-src 'self'; \
 form-action 'self'; \
 base-uri 'none'; \
 frame-ancestors 'self'";
@@ -134,25 +134,31 @@ where
 
             // Content-Security-Policy.
             //
-            // The site's own inventory is small: three stylesheets under /css, images
-            // under /images, and one script, /js/home.js. Everything else linked from a
-            // page is an ordinary <a href>, which CSP does not govern.
+            // The site's own inventory is small: stylesheets under /css, images under
+            // /images, three scripts under /js and one WebAssembly module under /wasm.
+            // Everything else linked from a page is an ordinary <a href>, which CSP does
+            // not govern. Nothing is loaded from any other origin, and the policy names
+            // no other origin.
             //
-            // The Google entries are all reCAPTCHA. api.js is fetched from www.google.com
-            // and pulls from www.gstatic.com; it renders the widget in an iframe on
-            // www.google.com and makes its own requests back there. Those are the reason
-            // for the script-src, img-src, connect-src and frame-src entries -- get any of
-            // them wrong and the checkbox never appears, which means nobody can submit a
-            // hash at all. That is the failure mode to watch for after a change here.
+            // Three entries exist for the proof of work that gates hash submissions, and
+            // getting any of them wrong means nobody can submit a hash at all -- that is
+            // the failure mode to watch for after a change here:
+            //
+            // * 'wasm-unsafe-eval' in script-src lets the page compile /wasm/pow.wasm
+            //   and lets each worker instantiate it. Despite the name it permits
+            //   WebAssembly only; it does not allow eval() or inline script.
+            // * worker-src 'self' lets the page start /js/pow-worker.js. A worker is
+            //   governed by the policy on its own script's response, which is this same
+            //   one, so the worker needs 'wasm-unsafe-eval' here as much as the page does.
+            // * connect-src 'self' lets the page fetch /pow/challenge and the module.
             //
             // 'unsafe-inline' is present for styles and nowhere else. The templates carry
-            // ~49 inline style attributes and reCAPTCHA injects its own, so removing it
-            // would be a large refactor; style injection is also a much weaker primitive
-            // than script injection, which is the one this actually constrains.
+            // dozens of inline style attributes, so removing it would be a large refactor;
+            // style injection is also a much weaker primitive than script injection,
+            // which is the one this actually constrains.
             //
-            // The inline <script> that used to be in home.html now lives in
-            // static/js/home.js precisely so script-src can stay 'self' with no
-            // 'unsafe-inline' and no hash to keep in step with the template.
+            // The page's script lives in files under /js precisely so script-src can stay
+            // 'self' with no 'unsafe-inline' and no hash to keep in step with a template.
             //
             // default-src 'none' means anything not listed -- objects, workers, manifests,
             // fonts from elsewhere -- is refused rather than quietly allowed.

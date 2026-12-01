@@ -158,9 +158,9 @@ ul, ol { padding-left: 40px; margin-left: 0; }
 textarea { resize: vertical; }
 
 /* ===== the cracking form ===========================================
-   Paste box on the left, captcha and submit stacked together on the right. Keeping
-   those two adjacent is the point: a full-width textarea with the button beneath it
-   puts hundreds of pixels between solving the captcha and pressing the button. */
+   Paste box on the left, submit on the right with its status line beneath it. The
+   status line is where the proof of work reports progress, so it sits directly under
+   the button that started it. */
 .io { display: flex; gap: 12px; align-items: flex-start; }
 .io .field { flex: 1; min-width: 0; }
 .io textarea {
@@ -172,11 +172,15 @@ textarea { resize: vertical; }
     border: solid #000 1px;
     background: #e9e9e9;
 }
-.io .side { flex: 0 0 302px; display: flex; flex-direction: column; gap: 10px; align-items: center; }
+.io .side { flex: 0 0 200px; display: flex; flex-direction: column; gap: 10px; align-items: center; }
 .io .side input[type="submit"] { width: 200px; padding: 9px 0; font: 10pt var(--sans); cursor: pointer; }
+.io .side input[type="submit"]:disabled { cursor: default; }
+.io .side .powstatus { font-size: 8pt; margin: 0; padding: 0; text-align: center; }
+.io .side .powstatus:empty { display: none; }
 @media (max-width: 700px) {
     .io { flex-direction: column; }
     .io .side { flex: 1 1 auto; width: 100%; align-items: flex-start; }
+    .io .side .powstatus { text-align: left; }
 }
 .supports { font-size: 8pt; margin: 8px 0 0; padding: 0; }
 
@@ -345,7 +349,7 @@ footer a:hover { color: #F00; }
 .wldl { color: black; text-decoration: none; }
 .wldl:hover { color: green; }
 
-/* A cracking error, e.g. a failed captcha or too many hashes. */
+/* A cracking error, e.g. a refused proof of work or too many hashes. */
 .error { color: #F00; }
 
 @media print {

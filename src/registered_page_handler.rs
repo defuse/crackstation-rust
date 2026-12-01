@@ -89,8 +89,7 @@ pub async fn handle(State(state): State<AppState>, request: Request<Body>) -> Re
 
     // Refuse cross-origin POSTs before anything with a side effect happens. Any
     // third-party page can make a visitor's browser POST here, and the handler would
-    // then report that visitor's IP address to Google as a CrackStation submission,
-    // and record a hit under their address -- neither of which the visitor did.
+    // then record a hit under that visitor's address, which the visitor did not make.
     //
     // CORS response headers cannot prevent this. A form POST of
     // application/x-www-form-urlencoded is a CORS "simple request", so there is no
@@ -133,7 +132,6 @@ pub async fn handle(State(state): State<AppState>, request: Request<Body>) -> Re
         captcha_bypass_header,
         query_string,
         url_prefix,
-        recaptcha_site_key: state.recaptcha_site_key,
     };
 
     // Dispatch based on HTTP method
@@ -227,7 +225,6 @@ fn render_not_found(client_ip: String) -> Response {
         captcha_bypass_header: None,
         query_string: None,
         url_prefix: "https://crackstation.net".to_string(),
-        recaptcha_site_key: crate::app_state::PRODUCTION_RECAPTCHA_SITE_KEY,
     };
 
     (StatusCode::NOT_FOUND, NotFoundPage { ctx }).into_response()

@@ -32,32 +32,22 @@ preimage = { version = "0.1.2", default-features = false }
 # solver in pow/wasm, which is why it lives in its own crate.
 crackstation-pow = { path = "pow/core" }
 
-# HTTP client (for reCAPTCHA verification)
-reqwest = { version = "0.12", features = ["json"] }
-
-# Crypto (for phpcount SHA256)
+# Crypto (phpcount visitor keys, proof-of-work challenge tags)
 sha2 = "0.10"
 hmac = "0.12"
 rand = { version = "0.10", features = ["sys_rng"] }
 hex = "0.4"
 
-# Serialization (for reCAPTCHA response)
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-
 # Logging
 tracing = "0.1"
 tracing-subscriber = { version = "0.3.20", features = ["env-filter"] }
-
-# Error handling
-anyhow = "1"
 
 # Misc
 bytes = "1"
 libc = "0.2"
 form_urlencoded = "1"
 
-# Constant-time comparison for captcha bypass secret
+# Constant-time comparison for the proof-of-work bypass secret
 subtle = "2.6"
 
 [build-dependencies]

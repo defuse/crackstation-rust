@@ -27,8 +27,8 @@ use crate::registry::{resolve_path, PathLookupResult};
 ///
 /// Sized for what the form can actually send, not for PHP's `post_max_size`. The only
 /// route that consumes a body is `/`, whose ceiling is twenty hashes -- at most 128 hex
-/// characters each -- plus a captcha token bounded at 8 KB by `recaptcha`. That is
-/// under 11 KB, so 128 KB is more than ten times any legitimate submission.
+/// characters each -- plus a proof of work of about 200 bytes (see `libs::pow`). That
+/// is under 4 KB, so 128 KB is more than thirty times any legitimate submission.
 ///
 /// The old value was 100 MB, and the number mattered because of what the handler does
 /// with a body rather than the body itself. `form_urlencoded::parse(..).collect()`
@@ -145,10 +145,13 @@ mod tests {
     }
 
     /// The cap must stay clear of what the form can legitimately send: twenty hashes of
-    /// 128 hex characters plus an 8 KB captcha token, under 11 KB in total.
+    /// 128 hex characters plus the proof-of-work fields, under 4 KB in total.
     #[test]
     fn the_cap_leaves_room_for_the_largest_legitimate_submission() {
-        let largest_form = 20 * (128 + 3) + 8 * 1024 + 128;
+        use crate::libs::pow::{MAX_CHALLENGE_LENGTH, MAX_NONCES_LENGTH};
+
+        // The commas between nonces arrive percent-encoded, three bytes for one.
+        let largest_form = 20 * (128 + 3) + MAX_CHALLENGE_LENGTH + MAX_NONCES_LENGTH * 3 + 128;
         assert!(
             MAX_BODY_BYTES > largest_form * 4,
             "{MAX_BODY_BYTES} leaves too little room over {largest_form} bytes of form"
