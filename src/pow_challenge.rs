@@ -58,7 +58,7 @@ mod tests {
         Router::new()
             .route(PATH, get(handle))
             .layer(SecurityHeadersLayer)
-            .with_state(Arc::new(ProofOfWork::new(Difficulty::parse("560"))))
+            .with_state(Arc::new(ProofOfWork::new(Difficulty::from_total(560))))
     }
 
     async fn request(method: Method) -> Response {
@@ -138,7 +138,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_response_is_an_uncacheable_json_challenge() {
-        let pow = ProofOfWork::new(Difficulty::parse("560"));
+        let pow = ProofOfWork::new(Difficulty::from_total(560));
 
         let response = challenge_response(&pow, 1_800_000_000);
 

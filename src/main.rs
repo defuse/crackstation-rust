@@ -30,7 +30,7 @@ mod registered_page_handler;
 mod registry;
 
 use app_state::AppState;
-use libs::pow::{Difficulty, ProofOfWork};
+use libs::pow::{ProofOfWork, DIFFICULTY};
 use libs::PhpCountService;
 use middleware::{
     blocking_middleware, buffer_body_middleware, SecurityHeadersLayer, UrlCanonicalizationLayer,
@@ -159,25 +159,13 @@ async fn async_main() {
     let phpcount = PhpCountService::connect(&phpcount_url).await.expect("Failed to connect to PHPCount database");
     tracing::info!("PHPCount database connected");
 
-    // The proof-of-work difficulty has no default: it is the site's only abuse control,
-    // and a server that started with a guessed value would look healthy while enforcing
-    // a cost nobody chose.
-    let pow_difficulty = Difficulty::parse(
-        &std::env::var("POW_DIFFICULTY").expect("POW_DIFFICULTY must be set"),
+    // The proof-of-work difficulty is a compiled-in constant rather than configuration;
+    // see `libs::pow::DIFFICULTY` for why and for how the value was chosen.
+    tracing::info!(
+        "Proof of work: {} Argon2 evaluations per submission on average",
+        DIFFICULTY.total(),
     );
-    if pow_difficulty.is_trivial() {
-        tracing::warn!(
-            "DEVELOPMENT PROOF OF WORK: POW_DIFFICULTY is {}, which costs a submitter \
-             almost nothing. Never run a public deployment like this.",
-            pow_difficulty.total(),
-        );
-    } else {
-        tracing::info!(
-            "Proof of work: {} Argon2 evaluations per submission on average",
-            pow_difficulty.total(),
-        );
-    }
-    let pow = ProofOfWork::new(pow_difficulty);
+    let pow = ProofOfWork::new(DIFFICULTY);
 
     // Initialize PreimageOracle from CRACKING_DIR
     tracing::info!("Loading hash lookup tables from {}...", cracking_dir.display());

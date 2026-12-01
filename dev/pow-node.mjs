@@ -11,7 +11,8 @@
 //       what the server accepts.
 //
 //   node dev/pow-node.mjs benchmark <workers> <evaluations>
-//       Measure evaluations per second, for choosing POW_DIFFICULTY: the difficulty
+//       Measure evaluations per second, for choosing the server's difficulty
+//       (DIFFICULTY in src/libs/pow.rs): the difficulty
 //       for a target solve time is the rate multiplied by that time in seconds.
 //
 //   node dev/pow-node.mjs submit <challenge-json>

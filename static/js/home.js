@@ -110,8 +110,9 @@
             },
         });
 
-        // For calibrating POW_DIFFICULTY: the rate is what this machine manages, so
-        // the difficulty for a target time is the rate multiplied by that time.
+        // For calibrating the server's difficulty (DIFFICULTY in src/libs/pow.rs): the
+        // rate is what this machine manages, so the difficulty for a target time is
+        // the rate multiplied by that time.
         console.log(
             "Proof of work: " + solved.evaluations + " evaluations in " +
             Math.round(solved.milliseconds) + " ms on " + workerCount() + " workers (" +

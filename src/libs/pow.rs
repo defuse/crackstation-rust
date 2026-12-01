@@ -100,12 +100,24 @@ pub const MAX_NONCES_LENGTH: usize =
 ///
 /// The browser reads the difficulty out of JSON as a JavaScript number, which is exact
 /// only up to 2^53 - 1. Nothing near this is solvable anyway; the bound exists so that
-/// a mistyped setting is a startup error rather than a client and server quietly
+/// a mistyped value fails the build rather than leaving a client and server quietly
 /// disagreeing about the puzzle.
 const MAX_PER_SOLUTION_DIFFICULTY: u64 = (1 << 53) - 1;
 
-/// Total difficulty below which the gate is not doing its job, and startup says so.
-const TRIVIAL_TOTAL_DIFFICULTY: u64 = 100;
+/// The work every submission must prove: 1024 Argon2 evaluations on average.
+///
+/// This is the site's one abuse-control setting, and it is a constant on purpose. It
+/// is not read from the environment: a deployment cannot forget it, cannot start with
+/// a development value left in a copied file, and cannot run a different cost from the
+/// one in the source. Changing it is an edit here and a rebuild, which is also the
+/// only thing that makes the deployment restart the server.
+///
+/// 1024 was chosen by measurement. On a 16-core desktop with dual-channel memory, the
+/// eight threads the page uses manage about 600 evaluations a second in Chrome and 540
+/// in Firefox, so a submission takes about 1.75 seconds on average there. Someone
+/// running an optimised native solver pays about 6 core-seconds for the same thing.
+/// Doubling this number doubles both.
+pub const DIFFICULTY: Difficulty = Difficulty::from_total(1024);
 
 /// Domain separation for the challenge tag, so the key could never be made to
 /// authenticate anything but a challenge of this format.
@@ -128,48 +140,35 @@ pub struct Difficulty {
 }
 
 impl Difficulty {
-    /// Parse `POW_DIFFICULTY`: the average number of Argon2 evaluations a browser must
-    /// perform per submission, across all [`SOLUTIONS_REQUIRED`] solutions.
+    /// A difficulty of `total` Argon2 evaluations per submission on average, shared
+    /// equally between the [`SOLUTIONS_REQUIRED`] solutions.
+    ///
+    /// `const`, so that [`DIFFICULTY`] is checked when the server is compiled: a value
+    /// this refuses is a build failure, not a startup failure.
     ///
     /// # Panics
     ///
-    /// Panics on anything that is not a positive whole number divisible by
-    /// [`SOLUTIONS_REQUIRED`]. There is no default and no rounding: this number is the
-    /// site's only abuse control, and a value silently adjusted from what the operator
-    /// wrote is a control set to something nobody chose.
-    pub fn parse(raw: &str) -> Self {
-        let total = parse_decimal(raw.trim()).unwrap_or_else(|| {
-            panic!(
-                "POW_DIFFICULTY is {raw:?}, which is not a whole number. Set it to the \
-                 average number of Argon2 evaluations a submission must cost."
-            )
-        });
-
-        if total == 0 {
-            panic!(
-                "POW_DIFFICULTY is 0, which no submission could ever satisfy. Set it to \
-                 the average number of Argon2 evaluations a submission must cost."
-            );
-        }
-
+    /// Panics on zero, on a total that is not a multiple of [`SOLUTIONS_REQUIRED`], and
+    /// on one too large for a browser to represent. There is no rounding: a value
+    /// silently adjusted from what was written is a control set to something nobody
+    /// chose.
+    pub const fn from_total(total: u64) -> Self {
         let solutions = SOLUTIONS_REQUIRED as u64;
-        if total % solutions != 0 {
-            panic!(
-                "POW_DIFFICULTY is {total}, which is not a multiple of {solutions}. A \
-                 submission carries {solutions} solutions of equal difficulty, so the \
-                 total has to divide evenly; rounding it would silently change the cost."
-            );
+        assert!(
+            total > 0,
+            "proof-of-work difficulty must not be zero: no submission could satisfy it"
+        );
+        assert!(
+            total % solutions == 0,
+            "proof-of-work difficulty must be a multiple of the number of solutions"
+        );
+        assert!(
+            total / solutions <= MAX_PER_SOLUTION_DIFFICULTY,
+            "proof-of-work difficulty is beyond what a browser can represent exactly"
+        );
+        Self {
+            per_solution: total / solutions,
         }
-
-        let per_solution = total / solutions;
-        if per_solution > MAX_PER_SOLUTION_DIFFICULTY {
-            panic!(
-                "POW_DIFFICULTY is {total}, which is beyond what a browser can represent \
-                 exactly and far beyond what one could solve."
-            );
-        }
-
-        Self { per_solution }
     }
 
     /// Average Argon2 evaluations needed to find one solution.
@@ -180,14 +179,6 @@ impl Difficulty {
     /// Average Argon2 evaluations needed for a whole submission.
     pub fn total(self) -> u64 {
         self.per_solution * SOLUTIONS_REQUIRED as u64
-    }
-
-    /// Whether this is too little work to deter anything.
-    ///
-    /// True for the value `dev/dotenv-example` ships, which is the obvious file to copy
-    /// when writing a production environment.
-    pub fn is_trivial(self) -> bool {
-        self.total() < TRIVIAL_TOTAL_DIFFICULTY
     }
 }
 
@@ -508,7 +499,8 @@ pub struct ProofOfWork {
 }
 
 impl ProofOfWork {
-    /// Create the gate with a fresh random key.
+    /// Create the gate with a fresh random key. The server passes [`DIFFICULTY`];
+    /// tests pass something they can solve in a few evaluations.
     ///
     /// The key lives only in this process. A restart therefore invalidates every
     /// outstanding challenge, which is harmless -- the browser fetches one at the moment
@@ -765,7 +757,7 @@ mod tests {
     /// Low enough that a test solves in a few evaluations, high enough (one nonce in
     /// four passes) that wrong answers exist to be rejected.
     fn difficulty() -> Difficulty {
-        Difficulty::parse("16")
+        Difficulty::from_total(16)
     }
 
     fn gate() -> ProofOfWork {
@@ -816,103 +808,87 @@ mod tests {
 
     // ===== Difficulty =====
 
+    /// The cost the deployed server enforces. Pinned so that changing it is a
+    /// deliberate edit in two places rather than a slip in one: this number is the
+    /// whole of the site's abuse control.
     #[test]
-    fn difficulty_is_divided_evenly_between_the_solutions() {
-        let difficulty = Difficulty::parse("560");
-        assert_eq!(difficulty.per_solution(), 140);
-        assert_eq!(difficulty.total(), 560);
+    fn the_deployed_difficulty_is_1024_evaluations_in_four_equal_parts() {
+        assert_eq!(DIFFICULTY.total(), 1024);
+        assert_eq!(DIFFICULTY.per_solution(), 256);
     }
 
     #[test]
-    fn difficulty_tolerates_surrounding_whitespace() {
-        assert_eq!(Difficulty::parse(" 16\n").total(), 16);
+    fn difficulty_is_divided_evenly_between_the_solutions() {
+        let difficulty = Difficulty::from_total(560);
+        assert_eq!(difficulty.per_solution(), 140);
+        assert_eq!(difficulty.total(), 560);
     }
 
     /// The smallest setting there is: one evaluation per solution, so every nonce passes.
     #[test]
     fn the_minimum_difficulty_is_one_evaluation_per_solution() {
-        assert_eq!(Difficulty::parse("4").per_solution(), 1);
+        assert_eq!(Difficulty::from_total(4).per_solution(), 1);
     }
 
-    #[test]
-    #[should_panic(expected = "POW_DIFFICULTY is \"\", which is not a whole number")]
-    fn an_empty_difficulty_is_refused() {
-        Difficulty::parse("");
-    }
-
-    #[test]
-    #[should_panic(expected = "POW_DIFFICULTY is \"lots\", which is not a whole number")]
-    fn a_non_numeric_difficulty_is_refused() {
-        Difficulty::parse("lots");
-    }
-
-    /// `str::parse` would accept this; the gate's own grammar does not.
-    #[test]
-    #[should_panic(expected = "POW_DIFFICULTY is \"+16\", which is not a whole number")]
-    fn a_signed_difficulty_is_refused() {
-        Difficulty::parse("+16");
-    }
-
-    #[test]
-    #[should_panic(expected = "POW_DIFFICULTY is \"-16\", which is not a whole number")]
-    fn a_negative_difficulty_is_refused() {
-        Difficulty::parse("-16");
-    }
-
-    #[test]
-    #[should_panic(expected = "POW_DIFFICULTY is \"1.5\", which is not a whole number")]
-    fn a_fractional_difficulty_is_refused() {
-        Difficulty::parse("1.5");
-    }
-
-    /// One more than `u64::MAX`: twenty digits, so it gets past the length check and
-    /// has to be refused by the conversion itself.
     #[test]
     #[should_panic(
-        expected = "POW_DIFFICULTY is \"18446744073709551616\", which is not a whole number"
+        expected = "proof-of-work difficulty must not be zero: no submission could satisfy it"
     )]
-    fn a_difficulty_that_overflows_is_refused() {
-        Difficulty::parse("18446744073709551616");
-    }
-
-    #[test]
-    #[should_panic(expected = "POW_DIFFICULTY is 0, which no submission could ever satisfy")]
     fn a_zero_difficulty_is_refused() {
-        Difficulty::parse("0");
+        Difficulty::from_total(0);
     }
 
     #[test]
-    #[should_panic(expected = "POW_DIFFICULTY is 562, which is not a multiple of 4")]
+    #[should_panic(
+        expected = "proof-of-work difficulty must be a multiple of the number of solutions"
+    )]
     fn a_difficulty_that_does_not_divide_evenly_is_refused() {
-        Difficulty::parse("562");
+        Difficulty::from_total(562);
     }
 
     /// 2^55 is a multiple of four whose quarter, 2^53, is one past the largest integer
     /// a browser reads exactly.
     #[test]
     #[should_panic(
-        expected = "POW_DIFFICULTY is 36028797018963968, which is beyond what a browser can represent"
+        expected = "proof-of-work difficulty is beyond what a browser can represent exactly"
     )]
     fn a_difficulty_a_browser_cannot_represent_is_refused() {
-        Difficulty::parse("36028797018963968");
+        Difficulty::from_total(1 << 55);
     }
 
     /// Four less than that is the largest setting accepted.
     #[test]
     fn the_largest_representable_difficulty_is_accepted() {
         assert_eq!(
-            Difficulty::parse("36028797018963964").per_solution(),
+            Difficulty::from_total((1 << 55) - 4).per_solution(),
             (1 << 53) - 1
         );
     }
 
-    /// The boundary of the startup warning, on both sides.
+    /// The grammar every number in a challenge or a nonce list is held to: digits and
+    /// nothing else, and no more of them than a `u64` can have.
     #[test]
-    fn only_a_difficulty_under_one_hundred_is_trivial() {
-        assert!(Difficulty::parse("16").is_trivial());
-        assert!(Difficulty::parse("96").is_trivial());
-        assert!(!Difficulty::parse("100").is_trivial());
-        assert!(!Difficulty::parse("560").is_trivial());
+    fn decimal_numbers_are_digits_and_nothing_else() {
+        assert_eq!(parse_decimal("0"), Some(0));
+        assert_eq!(parse_decimal("007"), Some(7));
+        assert_eq!(parse_decimal("18446744073709551615"), Some(u64::MAX));
+
+        for malformed in [
+            "",
+            "+16",
+            "-16",
+            " 16",
+            "16 ",
+            "1.5",
+            "0x10",
+            "1e3",
+            // one more than u64::MAX: twenty digits, refused by the conversion itself
+            "18446744073709551616",
+            // twenty-one digits, refused for its length
+            "000000000000000000001",
+        ] {
+            assert_eq!(parse_decimal(malformed), None, "{malformed:?}");
+        }
     }
 
     // ===== Issuing =====
@@ -1686,7 +1662,7 @@ mod tests {
     /// reported nonces without checking them could not pass by luck.
     #[test]
     fn the_browser_solver_finds_real_solutions_at_a_higher_difficulty() {
-        let gate = ProofOfWork::with_key(KEY, Difficulty::parse("256"), MAX_SPENT_CHALLENGES);
+        let gate = ProofOfWork::with_key(KEY, Difficulty::from_total(256), MAX_SPENT_CHALLENGES);
         let issued = gate.issue(NOW);
         assert_eq!(issued.difficulty, 64);
 

@@ -375,7 +375,7 @@ mod tests {
     fn the_page_script_submits_a_proof_of_work_the_server_accepts() {
         use crate::libs::pow::{browser, Accepted, Difficulty, ProofOfWork};
 
-        let pow = ProofOfWork::new(Difficulty::parse("16"));
+        let pow = ProofOfWork::new(Difficulty::from_total(16));
         let issued = pow.issue(1_800_000_000);
 
         let printed = browser::run(&["submit", &issued.to_json()]);
